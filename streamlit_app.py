@@ -436,6 +436,14 @@ elif page == "❤️ My List":
 
 elif page == "📊 Analytics":
     st.markdown("## 📊 Analytics")
+    _ok, _msg = im.omdb_health()
+    _tm_ok = bool(im.tmdb_get_list("/trending/all/day"))
+    with st.expander("🛠 App health" + ("" if (_ok and _tm_ok) else "  ⚠️ needs attention"), expanded=not (_ok and _tm_ok)):
+        st.markdown(f"**IMDb ratings for new titles:** {'✅ working' if _ok else '⚠️ not working'}" + ("" if _ok else f" ({im.esc(_msg)})"))
+        if not _ok:
+            st.caption("Titles in the library still show their IMDb rating. New releases and series fall back to the audience score "
+                       "until the ratings key is fixed in the app settings.")
+        st.markdown(f"**Posters, trailers and listings:** {'✅ working' if _tm_ok else '⚠️ not responding'}")
     min_v = st.select_slider("Only count titles with at least this many votes", [0, 100, 1000, 10000], value=100)
     data = catalog[catalog["numVotes"] >= min_v]
     layout = dict(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", font_color="#e8e8e8")
@@ -472,14 +480,3 @@ elif page == "📊 Analytics":
 # --------------------------------------------------------------------------
 im.render_sidebar_lists(list_slot)
 im.show_pending_dialogs()
-
-
-if page == "📊 Analytics":
-    st.divider()
-    with st.expander("🛠 App health"):
-        ok, msg = im.omdb_health()
-        st.markdown(f"**IMDb ratings for new titles:** {'✅ working' if ok else '⚠️ not working'}" + ("" if ok else f" ({im.esc(msg)})"))
-        if not ok:
-            st.caption("Titles in the library still show their IMDb rating. New releases and series fall back to the audience score "
-                       "until the ratings key is fixed in the app settings.")
-        st.markdown(f"**Posters, trailers and listings:** {'✅ working' if im.tmdb_get_list('/trending/all/day') else '⚠️ not responding'}")
