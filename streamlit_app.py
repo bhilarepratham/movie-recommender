@@ -119,6 +119,27 @@ def browse(source, scope, kind, *, show_language=True, allow_everything=False):
 # --------------------------------------------------------------------------
 # Pages
 # --------------------------------------------------------------------------
+def paged_grid(prefix, fetch, sig=()):
+    """Grid + Prev/Next for any `fetch(page) -> (items, total_pages)`; resets to page 1 when `sig` changes."""
+    if st.session_state.get(f"{prefix}_sig") != tuple(sig):
+        st.session_state[f"{prefix}_sig"], st.session_state[f"{prefix}_pg"] = tuple(sig), 1
+    pg = st.session_state.get(f"{prefix}_pg", 1)
+    with st.spinner("Loading..."):
+        items, total = fetch(pg)
+    if not items:
+        st.info("Nothing found for these filters. Try widening them.")
+        return
+    im.upcoming_grid(items, prefix)
+    x, y, z = st.columns([1, 2, 1])
+    if x.button("◀ Prev", disabled=pg <= 1, key=f"{prefix}_prev", use_container_width=True):
+        st.session_state[f"{prefix}_pg"] = pg - 1
+        st.rerun()
+    y.markdown(f"<div style='text-align:center;padding-top:.4rem'>Page {pg} of {total:,}</div>", unsafe_allow_html=True)
+    if z.button("Next ▶", disabled=pg >= total, key=f"{prefix}_next", use_container_width=True):
+        st.session_state[f"{prefix}_pg"] = pg + 1
+        st.rerun()
+
+
 if page == "🏠 Home":
     foryou = im.recommend_for_you(catalog, index, n=8, salt=str(st.session_state.get("fy_salt", 0)))
     if not foryou.empty:
@@ -205,24 +226,64 @@ elif page == "🎬 Movies":
     browse(catalog, "movies", "movie", allow_everything=True)
 
 elif page == "📺 TV Series":
+    import datetime as _dt
+    T = _dt.date.today()
+    iso = lambda d: d.isoformat()
     st.markdown("## 📺 TV Series")
-    t1, t2 = st.tabs(["🔥 Trending now", "📚 Browse library"])
-    with t1:
-        tv = im.tmdb_get_list("/discover/tv", {"sort_by": "popularity.desc", "include_adult": "false"})
-        if not tv:
-            st.info("Trending series are unavailable right now.")
-        for i in range(0, len(tv[:12]), 4):
-            for c, item in zip(st.columns(4), tv[i:i + 4]):
-                with c:
-                    with st.container(border=True):
-                        im.poster_or_placeholder(item.get("poster_path"), "📺", "w342")
-                        st.markdown(f"<div class='mc-title'>{im.esc(item.get('name', '?'))}</div>", unsafe_allow_html=True)
-                        st.caption(f"⭐ {item['vote_average']:.1f}" if item.get("vote_average") else "Not yet rated")
-                        if st.button("Open", key=f"tv_{item['id']}", use_container_width=True):
-                            st.session_state["open_tv"] = item["id"]
-                            st.session_state["open_n"] = st.session_state.get("open_n", 0) + 1
-                            st.rerun()
-    with t2:
+    st.caption("Web series, dramas, anime, reality and more, from every language.")
+    c1, c2 = st.columns(2)
+    slang = c1.selectbox("Language", list(im.TV_LANGS), key="tv_lang")
+    sgenre = c2.selectbox("Genre", ["All"] + list(im.TV_GENRE_IDS), key="tv_genre")
+    SL = im.TV_LANGS[slang]
+
+    def tvd(sort, fa_from=None, fa_to=None, air_from=None, air_to=None, votes=0, pg=1):
+        return im.discover_tv_cached(sort, sgenre, SL, fa_from, fa_to, air_from, air_to, votes, pg)
+
+    def tpaged(prefix, fetch, sig=()):
+        paged_grid(prefix, fetch, (prefix, slang, sgenre) + tuple(sig))
+
+    airing, _ = tvd("popularity.desc", air_from=iso(T - _dt.timedelta(days=7)), air_to=iso(T))
+    if airing:
+        st.markdown("### ⭐ Spotlight")
+        im.spotlight(airing[0], "tvsp")
+
+    tt = st.tabs(["🔥 Airing now", "🆕 New series", "📅 Coming soon", "⭐ Top rated", "🏆 All-time popular", "🎭 By genre", "🔎 Browse & search", "📚 Library"])
+    with tt[0]:
+        st.markdown("#### Popular shows with episodes this week")
+        tpaged("tv_air", lambda pg: tvd("popularity.desc", air_from=iso(T - _dt.timedelta(days=7)), air_to=iso(T), pg=pg))
+    with tt[1]:
+        st.markdown("#### Premiered in the last 6 months")
+        tpaged("tv_new", lambda pg: tvd("popularity.desc", fa_from=iso(T - _dt.timedelta(days=180)), fa_to=iso(T), pg=pg))
+    with tt[2]:
+        st.markdown("#### Premiering soon")
+        tpaged("tv_up", lambda pg: tvd("first_air_date.asc", fa_from=iso(T + _dt.timedelta(days=1)), fa_to=iso(T + _dt.timedelta(days=730)), pg=pg))
+    with tt[3]:
+        st.markdown("#### Highest rated (at least 300 votes)")
+        tpaged("tv_top", lambda pg: tvd("vote_average.desc", fa_to=iso(T), votes=300, pg=pg))
+    with tt[4]:
+        st.markdown("#### Most popular of all time")
+        tpaged("tv_pop", lambda pg: tvd("popularity.desc", fa_to=iso(T), votes=200, pg=pg))
+    with tt[5]:
+        st.caption("A quick look at each genre. Pick a language at the top to narrow it down.")
+        for gname in ["Drama", "Comedy", "Crime", "Action & Adventure", "Sci-Fi & Fantasy", "Mystery", "Animation", "Reality", "Documentary"]:
+            res, _ = im.discover_tv_cached("popularity.desc", gname, SL, None, iso(T), None, None, 100, 1)
+            if res:
+                st.markdown(f"#### {gname}")
+                im.upcoming_grid(res[:4], f"tv_g_{gname[:4]}")
+    with tt[6]:
+        q = st.text_input("Search series by title", placeholder="e.g. Breaking Bad, Sacred Games, Squid Game", key="tv_q")
+        if q.strip():
+            tpaged("tv_s", lambda pg: im.search_tv_cached(q.strip(), pg), sig=(q.strip(),))
+        else:
+            f1, f2 = st.columns(2)
+            ssort = f1.selectbox("Sort by", ["Most popular", "Top rated", "Newest first", "Oldest first"], key="tv_sort")
+            syears = f2.slider("First aired", 1950, T.year, (1950, T.year), key="tv_years")
+            sk = {"Most popular": "popularity.desc", "Top rated": "vote_average.desc",
+                  "Newest first": "first_air_date.desc", "Oldest first": "first_air_date.asc"}[ssort]
+            f_from = None if syears[0] == 1950 else f"{syears[0]}-01-01"
+            f_to = iso(T) if syears[1] == T.year else f"{syears[1]}-12-31"
+            tpaged("tv_all", lambda pg: tvd(sk, fa_from=f_from, fa_to=f_to, votes=200 if ssort == "Top rated" else 0, pg=pg), sig=(ssort, syears))
+    with tt[7]:
         browse(catalog, "tvlib", "tv")
 
 elif page == "📅 Upcoming":
@@ -273,25 +334,7 @@ elif page == "🇮🇳 Indian":
         return im.discover_cached(sort, igenre, LANG, "", d_from, d_to, ORIGIN, votes, page)
 
     def paged(prefix, fetch, sig=()):
-        """Grid + Prev/Next for any `fetch(page) -> (items, total_pages)`."""
-        full = (prefix, ilang, igenre) + tuple(sig)
-        if st.session_state.get(f"{prefix}_sig") != full:
-            st.session_state[f"{prefix}_sig"], st.session_state[f"{prefix}_pg"] = full, 1
-        pg = st.session_state.get(f"{prefix}_pg", 1)
-        with st.spinner("Loading..."):
-            items, total = fetch(pg)
-        if not items:
-            st.info("Nothing found for these filters. Try widening them.")
-            return
-        im.upcoming_grid(items, prefix)
-        a, b, c = st.columns([1, 2, 1])
-        if a.button("◀ Prev", disabled=pg <= 1, key=f"{prefix}_prev", use_container_width=True):
-            st.session_state[f"{prefix}_pg"] = pg - 1
-            st.rerun()
-        b.markdown(f"<div style='text-align:center;padding-top:.4rem'>Page {pg} of {total:,}</div>", unsafe_allow_html=True)
-        if c.button("Next ▶", disabled=pg >= total, key=f"{prefix}_next", use_container_width=True):
-            st.session_state[f"{prefix}_pg"] = pg + 1
-            st.rerun()
+        paged_grid(prefix, fetch, (prefix, ilang, igenre) + tuple(sig))
 
     hot, _ = disc("popularity.desc", iso(TODAY - _dt.timedelta(days=120)), iso(TODAY))
     if hot:
