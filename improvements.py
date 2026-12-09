@@ -29,6 +29,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import normalize
 
 TMDB = "https://api.themoviedb.org/3"
+VIDEO_LANGS = "en,null,hi,ta,te,ml,kn,bn,mr,pa,gu,ur,or,as,bho,ko,ja,es,fr"
 IMG = "https://image.tmdb.org/t/p"
 WR_M = 1000                      # votes needed before a title's own rating counts fully
 PAGE_SIZE = 12
@@ -514,12 +515,12 @@ def _resolve(h, tconst, title, year, is_tv):
 
 
 def _pick_trailer(j):
-    """Best YouTube trailer key from a TMDB `videos` block (official trailer > trailer > teaser)."""
+    """Best YouTube video: official trailer > trailer > teaser > clip/featurette (so far fewer titles show no video)."""
     vids = [v for v in ((j.get("videos") or {}).get("results") or []) if v.get("site") == "YouTube" and v.get("key")]
-    def rank(v):
-        return ({"Trailer": 0, "Teaser": 1}.get(v.get("type"), 2), 0 if v.get("official") else 1)
-    vids.sort(key=rank)
-    return vids[0]["key"] if vids and vids[0].get("type") in ("Trailer", "Teaser") else None
+    order = {"Trailer": 0, "Teaser": 1, "Clip": 2, "Featurette": 3, "Behind the Scenes": 4}
+    vids = [v for v in vids if v.get("type") in order]
+    vids.sort(key=lambda v: (order[v["type"]], 0 if v.get("official") else 1, 0 if v.get("iso_639_1") in ("en", j.get("original_language")) else 1))
+    return vids[0]["key"] if vids else None
 
 
 def _parse_details(j, ep):
@@ -561,7 +562,7 @@ def fetch_tmdb_details(tconst, title, year, content_type):
     try:
         r = requests.get(f"{TMDB}/{ep}/{hit['id']}", headers=h, timeout=8,
                          params={"language": "en-US", "append_to_response": "credits,watch/providers,recommendations,videos",
-                                 "include_video_language": "en,null"})
+                                 "include_video_language": VIDEO_LANGS})
         if r.ok:
             return _parse_details(r.json(), ep)
     except Exception:
@@ -578,7 +579,7 @@ def fetch_tmdb_tv(series_id):
     try:
         r = requests.get(f"{TMDB}/tv/{series_id}", headers=h, timeout=8,
                          params={"language": "en-US", "append_to_response": "credits,watch/providers,recommendations,videos",
-                                 "include_video_language": "en,null"})
+                                 "include_video_language": VIDEO_LANGS})
         if r.ok:
             j = r.json()
             d = _parse_details(j, "tv")
@@ -600,7 +601,7 @@ def _overview(tconst, title, year, content_type):
 
 
 def plot_similarity(seed_row, cand_df):
-    """TF-IDF similarity of TMDB plot summaries, scaled 0-1. None if no plot text is available."""
+    """TF-IDF similarity of plot summaries, scaled 0-1. None if no plot text is available."""
     seed_text = _overview(seed_row.get("tconst"), seed_row["primaryTitle"], seed_row.get("startYear"), seed_row.get("titleType"))
     if not seed_text:
         return None
@@ -709,6 +710,31 @@ def released_cached(region, genre, lang, page, days=45):
                            today.isoformat(), "", 0, page)
 
 
+INDIAN_CODES = {"hi", "ta", "te", "ml", "kn", "bn", "mr", "pa", "gu", "bho", "or", "as", "ur"}
+
+
+def search_indian(query, page=1):
+    """Title search limited to Indian-language films. Returns (results, total_pages)."""
+    h = _headers()
+    if not h or not query.strip():
+        return [], 0
+    try:
+        r = requests.get(f"{TMDB}/search/movie", headers=h, timeout=8,
+                         params={"query": query, "language": "en-US", "include_adult": "false", "page": int(page)})
+        if r.ok:
+            j = r.json()
+            res = [x for x in j.get("results", []) if x.get("original_language") in INDIAN_CODES and x.get("release_date")]
+            return res, min(int(j.get("total_pages") or 1), 20)
+    except Exception:
+        pass
+    return [], 0
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def search_indian_cached(query, page):
+    return search_indian(query, page)
+
+
 INDIAN_LANGS = {"All Indian languages": "", "Hindi": "hi", "Tamil": "ta", "Telugu": "te", "Malayalam": "ml", "Kannada": "kn",
                 "Bengali": "bn", "Marathi": "mr", "Punjabi": "pa", "Gujarati": "gu", "Bhojpuri": "bho", "Odia": "or",
                 "Assamese": "as", "Urdu": "ur"}
@@ -722,7 +748,7 @@ def fetch_tmdb_movie(tmdb_id):
     try:
         r = requests.get(f"{TMDB}/movie/{int(tmdb_id)}", headers=h, timeout=8,
                          params={"language": "en-US", "append_to_response": "credits,watch/providers,recommendations,videos",
-                                 "include_video_language": "en,null"})
+                                 "include_video_language": VIDEO_LANGS})
         if r.ok:
             d = _parse_details(r.json(), "movie")
             d["rating"], d["votes"] = r.json().get("vote_average") or 0, r.json().get("vote_count") or 0
@@ -796,6 +822,29 @@ def upcoming_grid(items, scope, cols=4):
                         st.rerun()
 
 
+def spotlight(item, scope="spot"):
+    """Big featured banner for one movie."""
+    row = upcoming_row(item)
+    with st.container(border=True):
+        a, b = st.columns([1, 3])
+        with a:
+            poster_or_placeholder(item.get("poster_path"), "🎬", "w342")
+        with b:
+            ov = (item.get("overview") or "").strip()
+            st.markdown(f"<div class='big-title'>{esc(row['primaryTitle'])}</div>"
+                        f"<div class='mc-meta' style='margin:.3rem 0'>{_tmdb_meta(row)}</div>"
+                        f"<div class='mc-sub'>{esc(fmt_genres(row['genres'], 4))}</div>"
+                        + (f"<div class='plot' style='margin-top:.6rem'>{esc(ov[:320] + ('...' if len(ov) > 320 else ''))}</div>" if ov else ""),
+                        unsafe_allow_html=True)
+            c1, c2, _ = st.columns([1, 1, 2])
+            if c1.button("▶ Trailer & details", key=f"{scope}_sp_{item['id']}", use_container_width=True):
+                open_title(row["_key"])
+            saved = in_list(row, "watchlist")
+            if c2.button("✅ Saved" if saved else "➕ Watchlist", key=f"{scope}_spwl_{item['id']}", use_container_width=True):
+                toggle_list(row, "watchlist")
+                st.rerun()
+
+
 def trailer_block(d, title, year=None, default_open=False, key=""):
     """Trailer toggle: plays the official YouTube trailer inline, or offers a YouTube search when none is listed."""
     if d.get("trailer"):
@@ -803,7 +852,7 @@ def trailer_block(d, title, year=None, default_open=False, key=""):
             st.video(f"https://www.youtube.com/watch?v={d['trailer']}")
     else:
         q = requests.utils.quote(f"{title} {fmt_year(year) if year is not None and not pd.isna(year) else ''} official trailer".strip())
-        st.caption(f"No trailer listed yet. [Search YouTube for one](https://www.youtube.com/results?search_query={q})")
+        st.caption(f"Trailer not available here. [Find it on YouTube](https://www.youtube.com/results?search_query={q})")
 
 # --------------------------------------------------------------------------
 # UI building blocks
@@ -952,7 +1001,7 @@ def movie_dialog(key):
         diversity = st.slider("Variety  ←  more varied | more similar  →", 0.3, 1.0, 0.65, 0.05, key=f"div_{key}")
         n = st.select_slider("How many", [4, 8, 12, 16], value=8, key=f"n_{key}")
         min_votes = st.select_slider("Ignore titles with fewer votes than", [0, 100, 500, 1000, 5000], value=500, key=f"mv_{key}")
-        use_plot = st.checkbox("Also compare plot summaries (slower, needs TMDB)", key=f"plot_{key}")
+        use_plot = st.checkbox("Also compare plot summaries (slower)", key=f"plot_{key}")
         shuffle = st.button("🔀 Show me different ones", key=f"shuf_{key}")
         if shuffle:
             st.session_state[f"salt_{key}"] = st.session_state.get(f"salt_{key}", 0) + 1
@@ -973,7 +1022,7 @@ def movie_dialog(key):
 
     if d.get("similar"):
         st.divider()
-        st.markdown("### 🍿 More like this (TMDB)")
+        st.markdown("### 🍿 More like this")
         cs = st.columns(4)
         for c, s in zip(cs, d["similar"][:4]):
             with c:
