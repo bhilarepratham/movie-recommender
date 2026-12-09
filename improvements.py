@@ -620,6 +620,7 @@ def _parse_details(j, ep):
             "genres": [g["name"] for g in (j.get("genres") or [])],
             "trailer": _pick_trailer(j), "release_date": j.get("release_date") or "", "title": j.get("title") or j.get("name") or "",
             "language": j.get("original_language") or "",
+            "next_ep": ((j.get("next_episode_to_air") or {}).get("air_date") or ""),
             "imdb_id": j.get("imdb_id") or (j.get("external_ids") or {}).get("imdb_id") or ""}
 
 
@@ -635,7 +636,7 @@ def fetch_tmdb_details(tconst, title, year, content_type):
         return {}
     try:
         r = requests.get(f"{TMDB}/{ep}/{hit['id']}", headers=h, timeout=8,
-                         params={"language": "en-US", "append_to_response": "credits,watch/providers,recommendations,videos",
+                         params={"language": "en-US", "append_to_response": "credits,watch/providers,recommendations,videos,external_ids",
                                  "include_video_language": VIDEO_LANGS})
         if r.ok:
             return _parse_details(r.json(), ep)
@@ -652,7 +653,7 @@ def fetch_tmdb_tv(series_id):
         return {}
     try:
         r = requests.get(f"{TMDB}/tv/{series_id}", headers=h, timeout=8,
-                         params={"language": "en-US", "append_to_response": "credits,watch/providers,recommendations,videos",
+                         params={"language": "en-US", "append_to_response": "credits,watch/providers,recommendations,videos,external_ids",
                                  "include_video_language": VIDEO_LANGS})
         if r.ok:
             j = r.json()
@@ -762,10 +763,63 @@ def imdb_badge(rating, votes=None, imdb_id=None) -> str:
 # --------------------------------------------------------------------------
 GENRE_IDS = {"Action": 28, "Adventure": 12, "Animation": 16, "Comedy": 35, "Crime": 80, "Documentary": 99, "Drama": 18,
              "Family": 10751, "Fantasy": 14, "Horror": 27, "Mystery": 9648, "Romance": 10749, "Sci-Fi": 878, "Thriller": 53}
-_ID_TO_GENRE = {v: k for k, v in GENRE_IDS.items()}
+TV_GENRE_IDS = {"Action & Adventure": 10759, "Animation": 16, "Comedy": 35, "Crime": 80, "Documentary": 99, "Drama": 18,
+                "Family": 10751, "Kids": 10762, "Mystery": 9648, "Reality": 10764, "Sci-Fi & Fantasy": 10765,
+                "Soap": 10766, "Talk": 10767, "War & Politics": 10768, "Western": 37}
+TV_LANGS = {"Any language": "", "English": "en", "Hindi": "hi", "Tamil": "ta", "Telugu": "te", "Malayalam": "ml",
+            "Korean": "ko", "Japanese": "ja", "Spanish": "es", "Turkish": "tr", "French": "fr"}
+_ID_TO_GENRE = {**{v: k for k, v in TV_GENRE_IDS.items()}, **{v: k for k, v in GENRE_IDS.items()}}
 UP_REGIONS = {"Worldwide": "", "United States": "US", "India": "IN", "United Kingdom": "GB"}
 UP_LANGS = {"Any language": "", "English": "en", "Hindi": "hi", "Tamil": "ta", "Telugu": "te", "Malayalam": "ml",
             "Kannada": "kn", "Marathi": "mr", "Korean": "ko", "Japanese": "ja"}
+
+
+def discover_tv(sort="popularity.desc", genre="All", lang="", fa_from=None, fa_to=None, air_from=None, air_to=None,
+                min_votes=0, page=1):
+    """TV discover. fa_* filter first air date, air_* filter any episode air date. Returns (results, total_pages)."""
+    h = _headers()
+    if not h:
+        return [], 0
+    params = {"language": "en-US", "include_adult": "false", "page": int(page), "sort_by": sort}
+    for k, v in (("first_air_date.gte", fa_from), ("first_air_date.lte", fa_to), ("air_date.gte", air_from),
+                 ("air_date.lte", air_to)):
+        if v:
+            params[k] = v
+    if genre != "All":
+        params["with_genres"] = TV_GENRE_IDS[genre]
+    if lang:
+        params["with_original_language"] = lang
+    if min_votes:
+        params["vote_count.gte"] = int(min_votes)
+    try:
+        r = requests.get(f"{TMDB}/discover/tv", headers=h, params=params, timeout=8)
+        if r.ok:
+            j = r.json()
+            return [x for x in j.get("results", []) if x.get("name")], min(int(j.get("total_pages") or 1), 500)
+    except Exception:
+        pass
+    return [], 0
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def discover_tv_cached(sort, genre, lang, fa_from, fa_to, air_from, air_to, min_votes, page):
+    return discover_tv(sort, genre, lang, fa_from, fa_to, air_from, air_to, min_votes, page)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def search_tv_cached(query, page):
+    h = _headers()
+    if not h or not query.strip():
+        return [], 0
+    try:
+        r = requests.get(f"{TMDB}/search/tv", headers=h, timeout=8,
+                         params={"query": query, "language": "en-US", "include_adult": "false", "page": int(page)})
+        if r.ok:
+            j = r.json()
+            return [x for x in j.get("results", []) if x.get("name")], min(int(j.get("total_pages") or 1), 20)
+    except Exception:
+        pass
+    return [], 0
 
 
 def discover_movies(sort="popularity.desc", genre="All", lang="", region="", date_from=None, date_to=None,
@@ -856,7 +910,7 @@ def fetch_tmdb_movie(tmdb_id):
         return {}
     try:
         r = requests.get(f"{TMDB}/movie/{int(tmdb_id)}", headers=h, timeout=8,
-                         params={"language": "en-US", "append_to_response": "credits,watch/providers,recommendations,videos",
+                         params={"language": "en-US", "append_to_response": "credits,watch/providers,recommendations,videos,external_ids",
                                  "include_video_language": VIDEO_LANGS})
         if r.ok:
             d = _parse_details(r.json(), "movie")
@@ -869,10 +923,12 @@ def fetch_tmdb_movie(tmdb_id):
 
 def upcoming_row(item) -> pd.Series:
     """Turn a TMDB movie result into a watchlist-compatible row."""
-    rd = item.get("release_date") or item.get("release_date_str") or ""
+    is_tv = "title" not in item and bool(item.get("name"))
+    rd = item.get("release_date") or item.get("first_air_date") or ""
     names = item.get("genre_names") or [_ID_TO_GENRE[g] for g in (item.get("genre_ids") or []) if g in _ID_TO_GENRE]
-    return pd.Series({"_key": f"tmdb:{item['id']}", "tconst": None, "titleType": "movie",
-                      "primaryTitle": item.get("title") or item.get("original_title") or "?",
+    return pd.Series({"_key": f"{'tmdbtv' if is_tv else 'tmdb'}:{item['id']}", "tconst": None,
+                      "titleType": "tvseries" if is_tv else "movie",
+                      "primaryTitle": item.get("title") or item.get("name") or item.get("original_title") or "?",
                       "startYear": float(rd[:4]) if rd[:4].isdigit() else np.nan, "genres": ", ".join(names),
                       "averageRating": item.get("vote_average") or np.nan, "numVotes": item.get("vote_count") or np.nan,
                       "language": item.get("original_language") or "",
@@ -1190,7 +1246,9 @@ def tv_dialog(series_id):
     with left:
         poster_or_placeholder(d.get("poster"), "📺")
     with right:
-        rating = f"⭐ {d['rating']:.1f}/10" if d.get("rating") else "Not yet rated"
+        imdb_r, imdb_v = fetch_imdb_rating(d.get("imdb_id"))
+        rating = (imdb_badge(imdb_r, imdb_v, d.get("imdb_id")) if imdb_r else
+                  (f"⭐ {d['rating']:.1f}/10 audience score" if d.get("rating") else "Not yet rated"))
         st.markdown(
             f"<div class='big-title'>{esc(d.get('name', 'Unknown'))}</div><div class='big-rating'>{rating}</div>"
             "<div class='meta-grid'>"
@@ -1199,6 +1257,8 @@ def tv_dialog(series_id):
             f"<div class='meta-box'><div class='meta-label'>EPISODES</div><div class='meta-value'>{d.get('episodes') or '-'}</div></div>"
             f"<div class='meta-box'><div class='meta-label'>STATUS</div><div class='meta-value'>{esc(d.get('status') or '-')}</div></div>"
             "</div>", unsafe_allow_html=True)
+        if d.get("next_ep"):
+            st.markdown(f"**Next episode:** {esc(release_label(d['next_ep']))}")
         st.markdown(f"**Genres:** {', '.join(d.get('genres', [])) or '-'}")
         if d.get("networks"):
             st.markdown(f"**Network:** {', '.join(d['networks'])}")
@@ -1206,6 +1266,19 @@ def tv_dialog(series_id):
             st.markdown(f"**Cast:** {', '.join(d['cast'][:5])}")
     st.markdown(f"<div class='plot'>{esc(d.get('overview') or 'No description available.')}</div>", unsafe_allow_html=True)
     trailer_block(d, d.get("name") or "", None, key=f"tv_{series_id}")
+    ctx = f"tmdbtv:{series_id}"
+    trow = upcoming_row({"id": series_id, "name": d.get("name"), "first_air_date": d.get("first_air") or "",
+                         "genre_names": d.get("genres") or [], "original_language": d.get("language"),
+                         "poster_path": d.get("poster"), "vote_average": d.get("rating"), "vote_count": d.get("votes")})
+    b1, b2 = st.columns(2)
+    if b1.button("✅ In watchlist (tap to remove)" if in_list(trow, "watchlist") else "➕ Add to watchlist",
+                 key=f"tvwl_{series_id}", use_container_width=True):
+        toggle_list(trow, "watchlist")
+        _after_action(ctx)
+    if b2.button("🙈 Not interested", key=f"tvhd_{series_id}", use_container_width=True):
+        hide_title(trow)
+        st.session_state.pop("open_key", None)
+        st.rerun()
     if d.get("stream"):
         st.markdown("**Where to watch (US)**<br>" + "".join(f"<span class='chip'>{esc(p)}</span>" for p in d["stream"]), unsafe_allow_html=True)
     if d.get("similar"):
@@ -1285,6 +1358,8 @@ def show_pending_dialogs():
     key = st.session_state.pop("open_key", None)
     if tv:
         tv_dialog(tv)
+    elif key and str(key).startswith("tmdbtv:"):
+        tv_dialog(int(str(key).split(":", 1)[1]))
     elif key and str(key).startswith("tmdb:"):
         upcoming_dialog(key)
     elif key:
