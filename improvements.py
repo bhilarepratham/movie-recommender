@@ -59,7 +59,7 @@ CSS = """
              border:1px solid rgba(255,107,107,.3); padding:.8rem .5rem; border-radius:12px; text-align:center; }
 .stat-value { color:#FF6B6B; font-size:1.5rem; font-weight:800; white-space:nowrap; line-height:1.2; }
 .stat-label { color:#9ca3af; font-size:.78rem; margin-top:.2rem; }
-div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stVerticalBlock"] > div.element-container .mc-title) {
+div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stVerticalBlock"] > div.element-container .mc-title), div[data-testid="stVerticalBlock"]:has(> div[data-testid="stElementContainer"] .mc-title) {
   background:linear-gradient(180deg,#1a1f3a,#0f1429); border:1px solid rgba(255,107,107,.25); border-radius:12px; }
 .mc-title { color:#FF6B6B; font-weight:700; font-size:.95rem; line-height:1.25; min-height:2.4em;
             display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
@@ -100,13 +100,13 @@ div[data-testid="stTextInput"] input { background:rgba(255,255,255,.06) !importa
 .header::after { content:""; position:absolute; inset:0; background:radial-gradient(circle at 85% 20%,rgba(255,255,255,.22),transparent 45%); pointer-events:none; }
 .header h1 { letter-spacing:-.02em; text-shadow:0 2px 14px rgba(0,0,0,.25); }
 /* cards */
-div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stVerticalBlock"] > div.element-container .mc-title) {
+div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stVerticalBlock"] > div.element-container .mc-title), div[data-testid="stVerticalBlock"]:has(> div[data-testid="stElementContainer"] .mc-title) {
   transition:transform .18s ease, box-shadow .2s ease, border-color .2s ease; animation:mcFadeUp .4s ease both; overflow:hidden; }
-div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stVerticalBlock"] > div.element-container .mc-title):hover {
+div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stVerticalBlock"] > div.element-container .mc-title):hover, div[data-testid="stVerticalBlock"]:has(> div[data-testid="stElementContainer"] .mc-title):hover {
   transform:translateY(-5px); border-color:rgba(255,107,107,.7); box-shadow:0 14px 34px rgba(0,0,0,.45),0 0 0 1px rgba(255,107,107,.35); }
 .poster { position:relative; overflow:hidden; border-radius:12px; aspect-ratio:2/3; background:#141a33; margin-bottom:.55rem; }
 .poster img { width:100%; height:100%; object-fit:cover; display:block; transition:transform .45s ease; }
-div[data-testid="stVerticalBlockBorderWrapper"]:hover .poster img { transform:scale(1.07); }
+div[data-testid="stVerticalBlockBorderWrapper"]:hover .poster img, div[data-testid="stVerticalBlock"]:has(> div[data-testid="stElementContainer"] .mc-title):hover .poster img { transform:scale(1.07); }
 .poster::after { content:""; position:absolute; inset:auto 0 0 0; height:38%; background:linear-gradient(transparent,rgba(5,8,22,.78)); pointer-events:none; }
 .pbadge { position:absolute; z-index:2; left:8px; top:8px; background:rgba(8,12,30,.82); backdrop-filter:blur(6px); color:#FFE66D;
           font-size:.74rem; font-weight:700; padding:3px 9px; border-radius:999px; border:1px solid rgba(255,230,109,.35); }
@@ -149,6 +149,11 @@ iframe[data-testid="stVideo"] { border-radius:14px; box-shadow:0 12px 34px rgba(
 hr { border-color:rgba(255,255,255,.08) !important; }
 [data-testid="stMain"] h2 { letter-spacing:-.015em; font-weight:800; }
 [data-testid="stToast"] { border-left:4px solid #4ECDC4; }
+@media (max-width: 1100px) and (min-width: 641px) {   /* card grids: 2 per row so buttons keep their labels */
+  div[data-testid="stHorizontalBlock"]:has(> div[data-testid="stColumn"] .mc-title) { flex-wrap:wrap; row-gap:.9rem; }
+  div[data-testid="stHorizontalBlock"]:has(> div[data-testid="stColumn"] .mc-title) > div[data-testid="stColumn"] {
+    min-width:calc(50% - 1rem) !important; flex:1 1 calc(50% - 1rem) !important; }
+}
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation:none !important; transition:none !important; } }
 @media (max-width: 640px) { .header { padding:1.1rem 1.2rem; } button[data-baseweb="tab"] { padding:.45rem .6rem; } }
 </style>
@@ -725,25 +730,64 @@ def tmdb_get_obj(path):
 
 # --------------------------------------------------------------------------
 # IMDb rating (OMDb)
+class _OmdbError(Exception):
+    pass
+
+
+def _omdb_key():
+    try:
+        return str(st.secrets["omdb_key"]).strip()
+    except Exception:
+        return None
+
+
 @st.cache_data(ttl=24 * 3600, show_spinner=False)
-def fetch_imdb_rating(imdb_id):
-    """(rating, votes) for an IMDb id, or (None, None). Uses the omdb_key secret."""
-    if not imdb_id:
-        return None, None
+def _omdb_lookup(imdb_id, title, year):
+    """Cached only on success (an exception is never cached, so a rate-limit or outage doesn't stick for a day)."""
+    key = _omdb_key()
+    if not key:
+        raise _OmdbError("no key")
+    params = {"apikey": key}
+    if imdb_id and str(imdb_id).startswith("tt"):
+        params["i"] = imdb_id
+    elif title:
+        params.update({"t": title, "type": "movie" if not year else "", **({"y": str(year)} if year else {})})
+        params = {k: v for k, v in params.items() if v != ""}
+    else:
+        raise _OmdbError("nothing to look up")
+    r = requests.get("https://www.omdbapi.com/", params=params, timeout=6)
+    j = r.json() if r.ok else {}
+    if j.get("Response") == "False":
+        raise _OmdbError(j.get("Error") or "not found")
+    if not r.ok:
+        raise _OmdbError(f"HTTP {r.status_code}")
+    rating = float(j["imdbRating"]) if j.get("imdbRating") not in (None, "N/A") else None
+    votes = int(str(j.get("imdbVotes", "0")).replace(",", "")) if j.get("imdbVotes") not in (None, "N/A") else None
+    return rating, votes, j.get("imdbID") or imdb_id
+
+
+def fetch_imdb_rating(imdb_id, title="", year=""):
+    """(rating, votes) from IMDb data; looks up by IMDb id, or by title+year when the id is unknown. (None, None) on any failure."""
     try:
-        key = str(st.secrets["omdb_key"]).strip()
+        rating, votes, _ = _omdb_lookup(imdb_id or "", title or "", str(year or ""))
+        return rating, votes
     except Exception:
         return None, None
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def omdb_health():
+    """(ok, message) for the ratings service, used by the Analytics health panel."""
+    if not _omdb_key():
+        return False, "No ratings key is configured."
     try:
-        r = requests.get("https://www.omdbapi.com/", params={"i": imdb_id, "apikey": key}, timeout=6)
-        if r.ok:
-            j = r.json()
-            rating = float(j["imdbRating"]) if j.get("imdbRating") not in (None, "N/A") else None
-            votes = int(str(j.get("imdbVotes", "0")).replace(",", "")) if j.get("imdbVotes") not in (None, "N/A") else None
-            return rating, votes
-    except Exception:
-        pass
-    return None, None
+        r = requests.get("https://www.omdbapi.com/", params={"apikey": _omdb_key(), "i": "tt0111161"}, timeout=6)
+        j = r.json() if r.content else {}
+        if j.get("Response") == "True" and j.get("imdbRating"):
+            return True, "Working"
+        return False, j.get("Error") or f"HTTP {r.status_code}"
+    except Exception as e:
+        return False, f"Unreachable ({type(e).__name__})"
 
 
 def imdb_badge(rating, votes=None, imdb_id=None) -> str:
@@ -1039,7 +1083,7 @@ def spotlight(item, scope="spot"):
                 st.rerun()
 
 
-def trailer_block(d, title, year=None, default_open=False, key=""):
+def trailer_block(d, title, year=None, default_open=True, key=""):
     """Trailer toggle: plays the official YouTube trailer inline, or offers a YouTube search when none is listed."""
     if d.get("trailer"):
         if st.toggle("▶ Watch trailer", value=default_open, key=f"trailer_{key}"):
@@ -1246,7 +1290,7 @@ def tv_dialog(series_id):
     with left:
         poster_or_placeholder(d.get("poster"), "📺")
     with right:
-        imdb_r, imdb_v = fetch_imdb_rating(d.get("imdb_id"))
+        imdb_r, imdb_v = fetch_imdb_rating(d.get("imdb_id"), d.get("name") or "", (d.get("first_air") or "")[:4])
         rating = (imdb_badge(imdb_r, imdb_v, d.get("imdb_id")) if imdb_r else
                   (f"⭐ {d['rating']:.1f}/10 audience score" if d.get("rating") else "Not yet rated"))
         st.markdown(
@@ -1325,7 +1369,7 @@ def upcoming_dialog(key):
             st.markdown(f"**Cast:** {', '.join(d['cast'][:5])}")
     st.markdown(f"<div class='plot'>{esc(d.get('overview') or 'No synopsis yet.')}</div>", unsafe_allow_html=True)
     trailer_block(d, title, row["startYear"], default_open=True, key=f"u_{tid}")
-    imdb_r, imdb_v = fetch_imdb_rating(d.get("imdb_id"))
+    imdb_r, imdb_v = fetch_imdb_rating(d.get("imdb_id"), title, (rd or "")[:4])
     if imdb_r:
         st.markdown(imdb_badge(imdb_r, imdb_v, d.get("imdb_id")), unsafe_allow_html=True)
     elif d.get("votes"):
