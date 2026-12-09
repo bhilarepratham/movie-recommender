@@ -1,654 +1,846 @@
 """
-CineMatch Improvements Module  (v2 — Hybrid Recommender)
-=========================================================
-Drop alongside streamlit_app.py.
+CineMatch v3 - logic + UI helpers
+=================================
+Lives next to streamlit_app.py.
 
-A) Hybrid Recommender  — fixes repetition with 4 strategies:
-     1. Content similarity  (TF-IDF on genres + mood + language + decade)
-     2. Collaborative-style signals  (popularity-weighted genre overlap)
-     3. Watch-history exclusion  (never re-surface already-seen titles)
-     4. Diversity injection  (MMR — Maximal Marginal Relevance)
-   Result: varied, non-repetitive, personalised recommendations.
-
-B) Watchlist / Favourites
-C) TMDB "More Like This" row + spinner helpers
-D) Paginated, filterable search
+What's in here
+  * prepare_catalog        - cleans the CSV, adds a weighted rating (fixes "10.0 from 12 votes" rankings)
+  * filter / sort / paginate helpers
+  * build_index / recommend - hybrid recommender: content (TF-IDF) + quality + popularity,
+                              taste profile from your lists, hidden titles, MMR diversity,
+                              per-seed variety, optional TMDB plot similarity
+  * fetch_tmdb_details     - ONE TMDB call per title (exact IMDb-id match, credits, providers, similar)
+  * watchlist / watched / hidden lists (+ JSON export/import)
+  * movie_dialog / tv_dialog - detail pop-ups (only the title you open does any API work)
 """
 
-import streamlit as st
-import pandas as pd
+import hashlib
+import html
+import json
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
+import pandas as pd
 import requests
+import scipy.sparse as sp
+import streamlit as st
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.preprocessing import normalize
 
-# ─────────────────────────────────────────────────────────────
-# A) HYBRID RECOMMENDER
-# ─────────────────────────────────────────────────────────────
+TMDB = "https://api.themoviedb.org/3"
+IMG = "https://image.tmdb.org/t/p"
+WR_M = 1000                      # votes needed before a title's own rating counts fully
+PAGE_SIZE = 12
+SERIES_TYPES = {"tvseries", "tvminiseries", "tv"}
 
-# ── 1. Feature engineering ───────────────────────────────────
+SORT_OPTIONS = {
+    "Best overall (weighted)": ("wr", False),
+    "Most popular (votes)": ("numVotes", False),
+    "Highest raw rating": ("averageRating", False),
+    "Newest first": ("startYear", False),
+    "Title A-Z": ("primaryTitle", True),
+}
 
-def _build_feature_text(row: pd.Series) -> str:
-    """
-    Rich text blob per movie for TF-IDF.
-    Genres are repeated 3× (strongest signal).
-    Mood 2×, language 1×, decade 1×, vote-tier 1×.
-    """
-    genres = str(row.get("genres", "")) if pd.notna(row.get("genres")) else ""
-    mood   = str(row.get("mood",   "")) if pd.notna(row.get("mood"))   else ""
-    lang   = str(row.get("language","")) if pd.notna(row.get("language")) else ""
+# --------------------------------------------------------------------------
+# Styling
+# --------------------------------------------------------------------------
+CSS = """
+<style>
+:root { --primary:#FF6B6B; --secondary:#4ECDC4; --accent:#FFE66D; }
+.stApp { background: linear-gradient(135deg,#0a0e27 0%,#1a1f3a 100%) !important; color:#e8e8e8 !important; }
+.header { background:linear-gradient(135deg,#FF6B6B 0%,#4ECDC4 100%); padding:1.6rem 2rem; border-radius:18px;
+          margin-bottom:1.5rem; box-shadow:0 15px 50px rgba(255,107,107,.25); }
+.header h1 { color:#fff; font-size:2.2rem; font-weight:800; margin:0; }
+.header p  { color:rgba(255,255,255,.95); margin:.3rem 0 0 0; font-size:1rem; }
+.stat-card { background:linear-gradient(135deg,rgba(255,107,107,.15),rgba(78,205,196,.1));
+             border:1px solid rgba(255,107,107,.3); padding:.8rem .5rem; border-radius:12px; text-align:center; }
+.stat-value { color:#FF6B6B; font-size:1.5rem; font-weight:800; white-space:nowrap; line-height:1.2; }
+.stat-label { color:#9ca3af; font-size:.78rem; margin-top:.2rem; }
+div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stVerticalBlock"] > div.element-container .mc-title) {
+  background:linear-gradient(180deg,#1a1f3a,#0f1429); border:1px solid rgba(255,107,107,.25); border-radius:12px; }
+.mc-title { color:#FF6B6B; font-weight:700; font-size:.95rem; line-height:1.25; min-height:2.4em;
+            display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.mc-meta { color:#FFE66D; font-size:.82rem; margin-top:.15rem; }
+.mc-sub  { color:#9ca3af; font-size:.76rem; margin-top:.15rem; min-height:1.1em;
+           overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.chip { display:inline-block; background:rgba(78,205,196,.18); color:#4ECDC4; padding:3px 10px; border-radius:6px;
+        margin:0 6px 6px 0; font-size:.85rem; border:1px solid rgba(78,205,196,.4); }
+.meta-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr)); gap:.6rem; margin:.6rem 0 1rem 0; }
+.meta-box { background:rgba(255,107,107,.1); padding:.55rem .8rem; border-radius:10px; border-left:3px solid #FF6B6B; }
+.meta-label { color:#FFE66D; font-weight:700; font-size:.72rem; }
+.meta-value { color:#e8e8e8; font-size:.9rem; margin-top:.15rem; }
+.plot { color:#b4bac5; line-height:1.7; background:rgba(255,107,107,.05); padding:1rem 1.2rem; border-radius:10px;
+        border-left:3px solid #4ECDC4; margin:.4rem 0 1rem 0; }
+.big-title { color:#FF6B6B; font-size:1.7rem; font-weight:800; line-height:1.2; }
+.big-rating { color:#FFE66D; font-size:1.1rem; font-weight:700; margin:.3rem 0; }
+.placeholder { background:linear-gradient(135deg,#FF6B6B,#4ECDC4); min-height:260px; display:flex; align-items:center;
+               justify-content:center; font-size:3rem; border-radius:12px; }
+[data-testid="stMain"] [data-testid="stWidgetLabel"] p, [data-testid="stMain"] label p { color:#cbd5e1 !important; }
+[data-testid="stMain"] h1, [data-testid="stMain"] h2, [data-testid="stMain"] h3 { color:#f1f5f9 !important; }
+div[data-testid="stTextInput"] input { background:rgba(255,255,255,.06) !important; border:1.5px solid rgba(255,107,107,.35) !important;
+  border-radius:10px !important; color:#e8e8e8 !important; }
+@media (max-width: 640px) { .header h1 { font-size:1.6rem; } .big-title { font-size:1.3rem; } }
+</style>
+"""
 
+
+def inject_css():
+    st.markdown(CSS, unsafe_allow_html=True)
+
+
+# --------------------------------------------------------------------------
+# Formatting helpers
+# --------------------------------------------------------------------------
+def esc(x) -> str:
+    return html.escape(str(x))
+
+
+def fmt_compact(n) -> str:
     try:
-        decade = f"decade{int(row['startYear']) // 10 * 10}"
+        n = float(n)
     except Exception:
-        decade = ""
+        return "-"
+    for limit, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= limit:
+            v = n / limit
+            return f"{v:.1f}".rstrip("0").rstrip(".") + suffix
+    return f"{int(n)}"
 
-    # Vote tier: blockbuster / popular / niche — adds diversity axis
+
+def fmt_year(y) -> str:
+    return str(int(y)) if pd.notna(y) else "-"
+
+
+def fmt_genres(g, limit=None) -> str:
+    parts = [p.strip() for p in str(g or "").replace("|", ",").split(",") if p.strip() and p.strip().lower() not in ("nan", "none", "\\n")]
+    if limit:
+        parts = parts[:limit]
+    return ", ".join(parts) if parts else "-"
+
+
+def fmt_rating(rating, votes=None) -> str:
     try:
-        votes = int(row.get("numVotes", 0))
-        if votes > 500_000:
-            tier = "blockbuster blockbuster"
-        elif votes > 50_000:
-            tier = "popular"
-        else:
-            tier = "niche"
+        r = float(rating)
     except Exception:
-        tier = ""
-
-    # Normalise genre separators so "Action,Adventure" → "Action Adventure"
-    genres_clean = genres.replace(",", " ").replace("|", " ")
-    mood_clean   = mood.replace(",", " ")
-
-    return (
-        f"{genres_clean} {genres_clean} {genres_clean} "
-        f"{mood_clean} {mood_clean} "
-        f"{lang} {decade} {tier}"
-    ).strip()
+        return "Not yet rated"
+    if r <= 0 or (votes is not None and float(votes or 0) <= 0):
+        return "Not yet rated"
+    return f"⭐ {r:.1f}"
 
 
-# ── 2. Index (cached for full session) ───────────────────────
+def genre_set(g) -> set:
+    return {p.strip() for p in str(g or "").split(",") if p.strip() and p.strip().lower() not in ("nan", "none")}
 
+
+# --------------------------------------------------------------------------
+# Catalogue preparation
+# --------------------------------------------------------------------------
+def prepare_catalog(df: pd.DataFrame) -> pd.DataFrame:
+    """Clean the raw CSV and add helper columns. Index == row position afterwards."""
+    df = df.copy()
+    defaults = {"tconst": None, "titleType": "movie", "primaryTitle": "Untitled", "genres": "",
+                "language": "Unknown", "mood": "", "runtimeMinutes": np.nan,
+                "startYear": np.nan, "averageRating": 0.0, "numVotes": 0}
+    for col, default in defaults.items():
+        if col not in df.columns:
+            df[col] = default
+    df["primaryTitle"] = df["primaryTitle"].fillna("Untitled").astype(str)
+    df["genres"] = (df["genres"].fillna("").astype(str)
+                    .replace({"nan": "", "None": "", "\\N": ""}).str.replace(r"\s*,\s*", ",", regex=True))
+    df["language"] = df["language"].fillna("Unknown").astype(str)
+    df["mood"] = df["mood"].fillna("").astype(str).replace({"nan": ""})
+    df["startYear"] = pd.to_numeric(df["startYear"], errors="coerce")
+    df["averageRating"] = pd.to_numeric(df["averageRating"], errors="coerce").fillna(0.0)
+    df["numVotes"] = pd.to_numeric(df["numVotes"], errors="coerce").fillna(0).astype(np.int64)
+    df["runtimeMinutes"] = pd.to_numeric(df["runtimeMinutes"], errors="coerce")
+    df["_type"] = df["titleType"].astype(str).str.lower()
+    df["_title_lc"] = df["primaryTitle"].str.lower()
+
+    rated = df["numVotes"] > 0
+    c_mean = float(df.loc[rated, "averageRating"].mean()) if rated.any() else 6.0
+    v = df["numVotes"].astype(float)
+    df["wr"] = (v / (v + WR_M)) * df["averageRating"] + (WR_M / (v + WR_M)) * c_mean
+
+    year_txt = df["startYear"].fillna(0).astype(int).astype(str)
+    fallback = df["primaryTitle"] + "|" + year_txt
+    df["_key"] = df["tconst"].where(df["tconst"].notna(), fallback).astype(str)
+    return df.reset_index(drop=True)
+
+
+def type_mask(df: pd.DataFrame, kind: str) -> pd.Series:
+    t = df["_type"]
+    series = t.isin(SERIES_TYPES)
+    if kind == "tv":
+        return series
+    if kind == "movie":
+        m = t.isin(["movie", "tvmovie"])
+        return m if m.any() else ~series
+    return pd.Series(True, index=df.index)
+
+
+# --------------------------------------------------------------------------
+# Filtering / sorting / pagination
+# --------------------------------------------------------------------------
 @st.cache_resource(show_spinner=False)
-def build_similarity_index(movies_df: pd.DataFrame):
-    """
-    Build TF-IDF matrix + positional index.
-    Returns (tfidf_matrix, index_series).
-    """
-    texts = movies_df.apply(_build_feature_text, axis=1).fillna("")
-    vec = TfidfVectorizer(
-        ngram_range=(1, 2),
-        max_features=12_000,
-        sublinear_tf=True,
-        min_df=2,
-    )
-    matrix = vec.fit_transform(texts)
-    index  = pd.Series(range(len(movies_df)), index=movies_df.index)
-    return matrix, index
+def filter_options(_df: pd.DataFrame, cache_key: str):
+    genres = (_df["genres"].str.split(",").explode().str.strip())
+    genres = sorted(g for g in genres.dropna().unique() if g)
+    langs = sorted(_df["language"].dropna().unique().tolist())
+    return genres, langs
 
 
-# ── 3. MMR diversity re-ranker ────────────────────────────────
-
-def _mmr_rerank(
-    candidate_indices: np.ndarray,
-    cos_scores: np.ndarray,
-    tfidf_matrix,
-    n: int,
-    lambda_: float = 0.65,
-) -> list:
-    """
-    Maximal Marginal Relevance:
-    Iteratively pick the candidate that maximises:
-        λ · relevance  −  (1-λ) · max_similarity_to_already_picked
-
-    lambda_=1.0 → pure relevance (no diversity)
-    lambda_=0.0 → pure diversity
-    0.65 gives a good relevance-diversity balance.
-    """
-    selected   = []
-    remaining  = list(candidate_indices)
-
-    while remaining and len(selected) < n:
-        if not selected:
-            # First pick: highest relevance
-            best = max(remaining, key=lambda i: cos_scores[i])
-        else:
-            sel_matrix = tfidf_matrix[selected]
-            best, best_score = None, -np.inf
-            for i in remaining:
-                rel  = cos_scores[i]
-                # Max similarity to any already-selected item
-                sim_to_sel = cosine_similarity(
-                    tfidf_matrix[i], sel_matrix
-                ).max()
-                score = lambda_ * rel - (1 - lambda_) * sim_to_sel
-                if score > best_score:
-                    best_score = score
-                    best = i
-        selected.append(best)
-        remaining.remove(best)
-
-    return selected
+def filter_catalog(df, query="", genre="All", lang="All", year_range=None, min_rating=0.0,
+                   min_votes=0, kind="all", hidden=()):
+    mask = pd.Series(True, index=df.index)
+    if kind != "all":
+        mask &= type_mask(df, kind)
+    q = (query or "").strip().lower()
+    if q:
+        mask &= df["_title_lc"].str.contains(q, regex=False)
+    if genre != "All":
+        mask &= df["genres"].str.contains(genre, regex=False)
+    if lang != "All":
+        mask &= df["language"] == lang
+    if year_range:
+        mask &= df["startYear"].between(year_range[0], year_range[1])
+    if min_rating:
+        mask &= df["averageRating"] >= min_rating
+    if min_votes:
+        mask &= df["numVotes"] >= min_votes
+    if hidden:
+        mask &= ~df["_key"].isin(list(hidden))
+    return df[mask]
 
 
-# ── 4. Collaborative popularity signal ───────────────────────
-
-def _popularity_boost(movies_df: pd.DataFrame) -> np.ndarray:
-    """
-    Soft popularity weight ∈ [0, 1].
-    Uses log-scaled vote counts so blockbusters don't dominate.
-    """
-    votes  = movies_df["numVotes"].fillna(1).clip(lower=1).values.astype(float)
-    log_v  = np.log1p(votes)
-    normed = (log_v - log_v.min()) / (log_v.max() - log_v.min() + 1e-9)
-    return normed   # shape: (n_movies,)
+def sort_catalog(df, sort_label, query=""):
+    col, asc = SORT_OPTIONS.get(sort_label, SORT_OPTIONS["Best overall (weighted)"])
+    q = (query or "").strip().lower()
+    if q:  # titles that START with the query first, then the chosen sort
+        starts = df["_title_lc"].str.startswith(q).astype(int)
+        return df.assign(_rel=starts).sort_values(["_rel", col], ascending=[False, asc], kind="mergesort")
+    return df.sort_values(col, ascending=asc, kind="mergesort")
 
 
-# ── 5. Main recommendation function ──────────────────────────
+def paginate(df, scope):
+    total = len(df)
+    pages = max(1, -(-total // PAGE_SIZE))
+    key = f"pg_{scope}"
+    page = min(max(1, st.session_state.get(key, 1)), pages)
+    st.session_state[key] = page
+    start = (page - 1) * PAGE_SIZE
 
-def get_hybrid_recommendations(
-    seed_movie: pd.Series,
-    movies_df: pd.DataFrame,
-    tfidf_matrix,
-    index_series: pd.Series,
-    n: int = 8,
-    min_rating: float = 5.5,
-    diversity_lambda: float = 0.65,
-    exclude_titles: set = None,   # already-watched titles
-) -> pd.DataFrame:
-    """
-    Hybrid recommender combining:
-      • Content similarity  (TF-IDF cosine)
-      • Popularity signal   (log vote boost, weight 0.15)
-      • Watch-history exclusion
-      • MMR diversity re-ranking
+    def _go(delta):
+        st.session_state[key] = min(max(1, st.session_state[key] + delta), pages)
 
-    Returns top-n DataFrame with _score and _similarity columns.
-    """
-    src_pos = index_series.get(seed_movie.name)
-    if src_pos is None:
-        return pd.DataFrame()
-
-    # ── Content similarity ───────────────────────────────────
-    src_vec     = tfidf_matrix[src_pos]
-    cos_scores  = cosine_similarity(src_vec, tfidf_matrix).flatten()
-    cos_scores[src_pos] = 0.0          # exclude self
-
-    # ── Popularity boost (15 % weight) ───────────────────────
-    pop_boost   = _popularity_boost(movies_df)
-    hybrid      = 0.85 * cos_scores + 0.15 * pop_boost
-
-    # ── Rating filter ─────────────────────────────────────────
-    ratings = movies_df["averageRating"].fillna(0).values
-    hybrid[ratings < min_rating] *= 0.05
-
-    # ── Watch-history exclusion ───────────────────────────────
-    if exclude_titles:
-        for idx, row in movies_df.iterrows():
-            if row.get("primaryTitle") in exclude_titles:
-                pos = index_series.get(idx)
-                if pos is not None:
-                    hybrid[pos] = 0.0
-
-    # ── Pre-filter: top 40 by hybrid score for MMR ───────────
-    top40_idx   = hybrid.argsort()[::-1][:40]
-    top40_idx   = top40_idx[hybrid[top40_idx] > 0.05]   # relevance floor
-
-    if len(top40_idx) == 0:
-        return pd.DataFrame()
-
-    # ── MMR diversity re-rank ─────────────────────────────────
-    diverse_idx = _mmr_rerank(
-        candidate_indices=top40_idx,
-        cos_scores=hybrid,
-        tfidf_matrix=tfidf_matrix,
-        n=n,
-        lambda_=diversity_lambda,
-    )
-
-    result = movies_df.iloc[diverse_idx].copy()
-    result["_similarity"] = cos_scores[diverse_idx]
-    result["_score"]      = hybrid[diverse_idx]
-    return result.reset_index(drop=True)
+    c1, c2, c3 = st.columns([4, 1, 1])
+    c1.markdown(f"<span style='color:#9ca3af;font-size:.9rem'>Showing {start + 1:,}-{min(start + PAGE_SIZE, total):,} of "
+                f"<b style='color:#FF6B6B'>{total:,}</b> &nbsp;·&nbsp; page {page}/{pages:,}</span>", unsafe_allow_html=True)
+    c2.button("◀ Prev", key=f"{key}_prev", disabled=page <= 1, on_click=_go, args=(-1,), use_container_width=True)
+    c3.button("Next ▶", key=f"{key}_next", disabled=page >= pages, on_click=_go, args=(1,), use_container_width=True)
+    return df.iloc[start:start + PAGE_SIZE]
 
 
-# ── 6. UI rendering ──────────────────────────────────────────
-
-def _render_mini_card(row: pd.Series) -> None:
-    genres_raw = row.get("genres", "")
-    genres     = str(genres_raw)[:30] if isinstance(genres_raw, str) else "—"
-    rating     = row.get("averageRating", "N/A")
-    year       = int(row["startYear"]) if pd.notna(row.get("startYear")) else "—"
-    title      = row.get("primaryTitle", "Unknown")
-    sim_pct    = int(row.get("_similarity", 0) * 100)
-    score_pct  = int(row.get("_score", 0) * 100)
-
-    match_badge = (
-        f'<span style="color:#4ECDC4;font-size:.72rem;">🔗 {sim_pct}% match</span>'
-        if sim_pct else ""
-    )
-
-    st.markdown(f"""
-    <div style="
-        background:linear-gradient(180deg,#1a1f3a,#0f1429);
-        border:1px solid rgba(255,107,107,0.25);
-        border-radius:12px;padding:0.9rem;height:100%;
-        transition:border-color .2s;">
-      <div style="color:#FF6B6B;font-weight:700;font-size:.88rem;margin-bottom:.3rem;
-                  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
-           title="{title}">{title}</div>
-      <div style="color:#FFE66D;font-size:.78rem;">⭐ {rating} &nbsp;·&nbsp; {year}</div>
-      <div style="color:#9ca3af;font-size:.72rem;margin-top:.2rem;
-                  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{genres}</div>
-      <div style="margin-top:.4rem;">{match_badge}</div>
-    </div>
-    """, unsafe_allow_html=True)
+def reset_page_on_change(scope, signature):
+    sk = f"sig_{scope}"
+    if st.session_state.get(sk) != signature:
+        st.session_state[sk] = signature
+        st.session_state[f"pg_{scope}"] = 1
 
 
-def render_ai_recommendations(
-    seed_movie: pd.Series,
-    movies_df: pd.DataFrame,
-    label: str = "Because you viewed",
-    n: int = 8,
-    diversity: float = 0.65,
-) -> None:
-    """
-    Render the full 'Because you viewed X' recommendation row.
-    Respects the user's watched list to avoid repetition.
-    """
-    watched_titles = {
-        d.get("primaryTitle")
-        for d in st.session_state.get("watched", {}).values()
-    }
-
-    with st.spinner("🤖 Finding diverse recommendations…"):
-        matrix, index = build_similarity_index(movies_df)
-        recs = get_hybrid_recommendations(
-            seed_movie, movies_df, matrix, index,
-            n=n,
-            diversity_lambda=diversity,
-            exclude_titles=watched_titles,
-        )
-
-    if recs.empty:
-        return
-
-    title = seed_movie.get("primaryTitle", "this movie")
-    st.markdown(f"### 🎯 {label} **{title}**")
-
-    # ── Diversity slider (user-tunable) ──────────────────────
-    with st.expander("⚙️ Tune recommendations", expanded=False):
-        new_div = st.slider(
-            "Diversity  ←  More varied  |  More similar  →",
-            min_value=0.3, max_value=1.0, value=diversity,
-            step=0.05,
-            key=f"div_slider_{seed_movie.get('tconst','x')}",
-        )
-        new_n = st.slider(
-            "Number of recommendations",
-            min_value=4, max_value=16, value=n, step=2,
-            key=f"n_slider_{seed_movie.get('tconst','x')}",
-        )
-        if new_div != diversity or new_n != n:
-            with st.spinner("Recalculating…"):
-                recs = get_hybrid_recommendations(
-                    seed_movie, movies_df, matrix, index,
-                    n=new_n,
-                    diversity_lambda=new_div,
-                    exclude_titles=watched_titles,
-                )
-
-    n_cols = min(4, len(recs))
-    cols   = st.columns(n_cols)
-    for i, (_, row) in enumerate(recs.iterrows()):
-        with cols[i % n_cols]:
-            _render_mini_card(row)
+# --------------------------------------------------------------------------
+# Lists: watchlist / watched / hidden
+# --------------------------------------------------------------------------
+def _lists():
+    if "lists" not in st.session_state:
+        st.session_state["lists"] = {"watchlist": {}, "watched": {}, "hidden": {}}
+    return st.session_state["lists"]
 
 
-# ─────────────────────────────────────────────────────────────
-# B) WATCHLIST / FAVOURITES
-# ─────────────────────────────────────────────────────────────
-
-def _init_watchlist() -> None:
-    if "watchlist" not in st.session_state:
-        st.session_state.watchlist = {}
-    if "watched" not in st.session_state:
-        st.session_state.watched = {}
+_KEEP = ["_key", "tconst", "titleType", "primaryTitle", "startYear", "genres", "averageRating", "numVotes",
+         "language", "runtimeMinutes", "mood", "wr"]
 
 
-def watchlist_add(movie_row: pd.Series, list_key: str = "watchlist") -> None:
-    _init_watchlist()
-    key = str(movie_row.get("tconst", movie_row.get("primaryTitle", id(movie_row))))
-    st.session_state[list_key][key] = movie_row.to_dict()
+def _slim(row) -> dict:
+    d = {}
+    for k in _KEEP:
+        if k in row.index:
+            v = row[k]
+            d[k] = None if (isinstance(v, float) and np.isnan(v)) else (v.item() if hasattr(v, "item") else v)
+    return d
 
 
-def watchlist_remove(movie_row: pd.Series, list_key: str = "watchlist") -> None:
-    _init_watchlist()
-    key = str(movie_row.get("tconst", movie_row.get("primaryTitle", id(movie_row))))
-    st.session_state[list_key].pop(key, None)
+def in_list(row, name) -> bool:
+    return row["_key"] in _lists()[name]
 
 
-def is_in_watchlist(movie_row: pd.Series, list_key: str = "watchlist") -> bool:
-    _init_watchlist()
-    key = str(movie_row.get("tconst", movie_row.get("primaryTitle", id(movie_row))))
-    return key in st.session_state.get(list_key, {})
+def toggle_list(row, name):
+    lst = _lists()[name]
+    k = row["_key"]
+    if k in lst:
+        lst.pop(k)
+    else:
+        lst[k] = _slim(row)
+        if name == "watched":                    # watched implies it's no longer "to watch"
+            _lists()["watchlist"].pop(k, None)
 
 
-def render_watchlist_buttons(movie_row: pd.Series) -> None:
-    _init_watchlist()
-    in_wl   = is_in_watchlist(movie_row, "watchlist")
-    in_wtch = is_in_watchlist(movie_row, "watched")
-    title   = movie_row.get("primaryTitle", "movie")
-    key_b   = str(movie_row.get("tconst", title))
-
-    col1, col2, col3 = st.columns([1, 1, 2])
-    with col1:
-        if in_wl:
-            if st.button("✅ Saved", key=f"wl_rem_{key_b}", use_container_width=True):
-                watchlist_remove(movie_row, "watchlist")
-                st.rerun()
-        else:
-            if st.button("➕ Watchlist", key=f"wl_add_{key_b}", use_container_width=True):
-                watchlist_add(movie_row, "watchlist")
-                st.toast(f"Added **{title}** to your watchlist!", icon="🎬")
-    with col2:
-        if in_wtch:
-            if st.button("👁 Watched", key=f"wt_rem_{key_b}", use_container_width=True,
-                         help="Mark as unwatched"):
-                watchlist_remove(movie_row, "watched")
-                st.rerun()
-        else:
-            if st.button("👁 Mark watched", key=f"wt_add_{key_b}", use_container_width=True):
-                watchlist_add(movie_row, "watched")
-                st.toast(f"Marked **{title}** as watched!", icon="✅")
+def hide_title(row):
+    _lists()["hidden"][row["_key"]] = str(row["primaryTitle"])
+    _lists()["watchlist"].pop(row["_key"], None)
 
 
-def render_watchlist_sidebar() -> None:
-    _init_watchlist()
-    wl_count = len(st.session_state.watchlist)
-    wt_count = len(st.session_state.watched)
-
-    if wl_count == 0 and wt_count == 0:
-        st.sidebar.markdown(
-            "<div style='color:#9ca3af;font-size:.82rem;'>No saved titles yet.</div>",
-            unsafe_allow_html=True,
-        )
-        return
-
-    st.sidebar.markdown(f"""
-    <div style="display:flex;gap:.5rem;margin-bottom:.5rem;">
-      <div style="flex:1;background:rgba(255,107,107,.12);border:1px solid rgba(255,107,107,.3);
-                  border-radius:8px;padding:.6rem;text-align:center;">
-        <div style="color:#FF6B6B;font-size:1.3rem;font-weight:800;">{wl_count}</div>
-        <div style="color:#9ca3af;font-size:.72rem;">To Watch</div>
-      </div>
-      <div style="flex:1;background:rgba(78,205,196,.12);border:1px solid rgba(78,205,196,.3);
-                  border-radius:8px;padding:.6rem;text-align:center;">
-        <div style="color:#4ECDC4;font-size:1.3rem;font-weight:800;">{wt_count}</div>
-        <div style="color:#9ca3af;font-size:.72rem;">Watched</div>
-      </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    if wl_count > 0:
-        with st.sidebar.expander(f"📋 My Watchlist ({wl_count})"):
-            for key, data in list(st.session_state.watchlist.items()):
-                c1, c2 = st.columns([4, 1])
-                c1.markdown(
-                    f"<span style='color:#e8e8e8;font-size:.8rem;'>{data.get('primaryTitle','?')}"
-                    f" <span style='color:#9ca3af'>({int(data.get('startYear',0))})</span></span>",
-                    unsafe_allow_html=True,
-                )
-                if c2.button("✕", key=f"sid_rem_{key}"):
-                    st.session_state.watchlist.pop(key, None)
-                    st.rerun()
+def hidden_keys() -> set:
+    return set(_lists()["hidden"].keys())
 
 
-def render_full_watchlist_page(movies_df: pd.DataFrame) -> None:
-    _init_watchlist()
-    st.markdown("## ❤️ My List")
-    tab1, tab2 = st.tabs([
-        f"📋 To Watch ({len(st.session_state.watchlist)})",
-        f"✅ Watched ({len(st.session_state.watched)})",
-    ])
-
-    for tab, list_key, label in [
-        (tab1, "watchlist", "watchlist"),
-        (tab2, "watched",   "watched"),
-    ]:
-        with tab:
-            items = st.session_state.get(list_key, {})
-            if not items:
-                st.info(f"Your {label} is empty. Browse movies and hit ➕ / 👁 to add them!")
-                continue
-
-            df = pd.DataFrame(list(items.values()))
-            col_sort, col_clear = st.columns([3, 1])
-            sort_by = col_sort.selectbox(
-                "Sort by", ["Rating ↓","Year ↓","Title A-Z"],
-                key=f"sort_{list_key}"
-            )
-            if col_clear.button("🗑 Clear all", key=f"clear_{list_key}"):
-                st.session_state[list_key] = {}
-                st.rerun()
-
-            if sort_by == "Rating ↓":
-                df = df.sort_values("averageRating", ascending=False)
-            elif sort_by == "Year ↓":
-                df = df.sort_values("startYear", ascending=False)
-            else:
-                df = df.sort_values("primaryTitle")
-
-            cols = st.columns(4)
-            for i, (_, row) in enumerate(df.iterrows()):
-                row_s = pd.Series(row)
-                with cols[i % 4]:
-                    _render_mini_card(row_s)
-                    key_b = str(row_s.get("tconst", row_s.get("primaryTitle", i)))
-                    if st.button("Remove", key=f"rm_{list_key}_{key_b}", use_container_width=True):
-                        watchlist_remove(row_s, list_key)
-                        st.rerun()
-
-            # "Watch Next" powered by hybrid recommender
-            if list_key == "watched" and len(df) >= 2:
-                st.divider()
-                st.markdown("### 🤖 Watch Next — based on your history")
-                seed_row  = df.sort_values("averageRating", ascending=False).iloc[0]
-                seed_s    = pd.Series(seed_row)
-                match     = movies_df[movies_df["primaryTitle"] == seed_s.get("primaryTitle")]
-                if not match.empty:
-                    render_ai_recommendations(
-                        match.iloc[0], movies_df,
-                        label="Because you highly rated",
-                        n=8, diversity=0.7,
-                    )
+def export_lists_json() -> str:
+    return json.dumps(_lists(), default=str, indent=1)
 
 
-# ─────────────────────────────────────────────────────────────
-# C) TMDB "MORE LIKE THIS" + SPINNER HELPERS
-# ─────────────────────────────────────────────────────────────
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def get_tmdb_similar_movies(tmdb_id: int, content_type: str = "movie") -> list:
+def import_lists_json(text: str) -> bool:
     try:
-        bearer_token = st.secrets["tmdb_token"]
-        endpoint = "tv" if content_type in ("tv","tvseries","tvmovie") else "movie"
-        url  = f"https://api.themoviedb.org/3/{endpoint}/{tmdb_id}/recommendations"
-        hdrs = {"accept":"application/json","Authorization":f"Bearer {bearer_token}"}
-        resp = requests.get(url, headers=hdrs, params={"language":"en-US","page":1}, timeout=6)
-        if resp.status_code == 200:
-            return resp.json().get("results",[])[:8]
+        data = json.loads(text)
+        for name in ("watchlist", "watched", "hidden"):
+            if isinstance(data.get(name), dict):
+                _lists()[name].update(data[name])
+        return True
+    except Exception:
+        return False
+
+
+def open_title(key, reopen=None):
+    """Open the detail pop-up for `key` on the next run."""
+    st.session_state["open_key"] = key
+    st.rerun()
+
+
+def _after_action(context_key):
+    """Re-run so counts update; re-open the pop-up the action came from."""
+    if context_key:
+        st.session_state["open_key"] = context_key
+    st.rerun()
+
+
+# --------------------------------------------------------------------------
+# Recommender
+# --------------------------------------------------------------------------
+def _feature_texts(df: pd.DataFrame) -> pd.Series:
+    g = df["genres"].str.replace(r"[,|]", " ", regex=True).str.strip()
+    g = g.where(g != "", "nogenre")
+    mood = df["mood"].str.replace(r"[,|]", " ", regex=True)
+    lang = "lang_" + df["language"].str.replace(r"\W+", "_", regex=True)
+    decade = "dec_" + (df["startYear"] // 10 * 10).fillna(0).astype(int).astype(str)
+    def bucket(col, bins, prefix):
+        b = pd.cut(df[col], bins, labels=[f"{prefix}{i}" for i in range(len(bins) - 1)])
+        return b.astype(object).where(b.notna(), f"{prefix}na").astype(str)    # missing -> "<prefix>na", never NaN
+
+    votes = bucket("numVotes", [-1, 500, 5000, 50000, 500000, np.inf], "v")
+    band = bucket("averageRating", [-1, 4, 5.5, 6.5, 7.5, 8.5, 11], "r")
+    rt = bucket("runtimeMinutes", [-1, 45, 80, 100, 120, 150, 1e9], "t")
+    typ = "type_" + df["_type"].str.replace(r"\W+", "", regex=True)
+    return (g + " " + g + " " + g + " " + mood + " " + lang + " " + decade + " " + votes + " " + band + " " + rt + " " + typ).fillna("")
+
+
+@st.cache_resource(show_spinner="Building the recommendation index (one-time)...")
+def build_index(_df: pd.DataFrame, version: int):
+    texts = _feature_texts(_df)
+    vec = TfidfVectorizer(ngram_range=(1, 2), max_features=20000, sublinear_tf=True, min_df=2, dtype=np.float32)
+    X = vec.fit_transform(texts).tocsr()
+    quality = np.clip((_df["wr"].to_numpy() - 5.0) / 3.5, 0, 1).astype(np.float32)
+    lv = np.log1p(_df["numVotes"].to_numpy().astype(np.float64))
+    pop = ((lv - lv.min()) / (lv.max() - lv.min() + 1e-9)).astype(np.float32)
+    return {"X": X, "vec": vec, "quality": quality, "pop": pop,
+            "votes": _df["numVotes"].to_numpy(), "rating": _df["averageRating"].to_numpy(),
+            "key_to_pos": dict(zip(_df["_key"], range(len(_df))))}
+
+
+def query_vector(idx, rows, weights=None):
+    """Normalised sparse query built from one or more title rows (dicts or Series)."""
+    vecs, ws = [], []
+    for i, r in enumerate(rows):
+        pos = idx["key_to_pos"].get(r["_key"])
+        if pos is not None:
+            v = idx["X"][pos]
+        else:                                    # title not in the main catalogue -> vectorise on the fly
+            one = prepare_catalog(pd.DataFrame([dict(r)]))
+            v = idx["vec"].transform(_feature_texts(one))
+        vecs.append(v)
+        ws.append(1.0 if weights is None else weights[i])
+    if not vecs:
+        return None
+    total = sp.vstack([v * w for v, w in zip(vecs, ws)]).sum(axis=0)
+    return normalize(sp.csr_matrix(total))
+
+
+def taste_vector(idx):
+    """Centroid of everything the user watched (weight 1) or saved (weight 0.5)."""
+    L = _lists()
+    rows = list(L["watched"].values()) + list(L["watchlist"].values())
+    if not rows:
+        return None
+    w = [1.0] * len(L["watched"]) + [0.5] * len(L["watchlist"])
+    return query_vector(idx, rows, w)
+
+
+def _mmr(rel, S, n, lam):
+    rel_n = (rel - rel.min()) / (rel.max() - rel.min() + 1e-9)
+    sel, rem = [], list(range(len(rel)))
+    while rem and len(sel) < n:
+        if not sel:
+            best = max(rem, key=lambda i: rel_n[i])
+        else:
+            best = max(rem, key=lambda i: lam * rel_n[i] - (1 - lam) * S[i, sel].max())
+        sel.append(best)
+        rem.remove(best)
+    return sel
+
+
+def recommend(idx, df, qvec, *, n=8, min_votes=500, min_rating=5.5, exclude_keys=(), diversity=0.65,
+              salt="", pool=60, rerank=None):
+    """Hybrid recommendation. diversity: 1.0 = pure relevance, lower = more varied."""
+    if qvec is None:
+        return df.iloc[0:0]
+    sims = np.asarray((idx["X"] @ qvec.T).todense()).ravel()
+    score = 0.65 * sims + 0.25 * idx["quality"] + 0.10 * idx["pop"]
+    rng = np.random.default_rng(int(hashlib.md5(salt.encode()).hexdigest()[:8], 16))
+    score = score + rng.random(len(score)) * 0.03          # per-seed variety among near-identical titles
+
+    ok = (idx["votes"] >= min_votes) & (idx["rating"] >= min_rating)
+    for k in exclude_keys:
+        p = idx["key_to_pos"].get(k)
+        if p is not None:
+            ok[p] = False
+    score = np.where(ok, score, -np.inf)
+
+    pool = min(pool, int(ok.sum()))
+    if pool <= 0:
+        return df.iloc[0:0]
+    top = np.argpartition(-score, pool - 1)[:pool]
+    top = top[np.argsort(-score[top])]
+
+    rel = score[top].copy()
+    if rerank is not None:
+        extra = rerank(df.iloc[top])
+        if extra is not None:
+            rel_n = (rel - rel.min()) / (rel.max() - rel.min() + 1e-9)
+            rel = 0.6 * rel_n + 0.4 * extra
+    Xp = idx["X"][top]
+    S = (Xp @ Xp.T).toarray()
+    sel = _mmr(rel, S, n, diversity)
+    out = df.iloc[top[sel]].copy()
+    out["_sim"] = sims[top[sel]]
+    return out
+
+
+def recommend_for_title(row, df, idx, *, n=8, diversity=0.65, min_votes=500, use_plot=False, salt_extra=""):
+    q = query_vector(idx, [row])
+    taste = taste_vector(idx)
+    if q is not None and taste is not None:                 # hybrid: this title + your history
+        q = normalize(sp.csr_matrix(q * 1.0 + taste * 0.35))
+    L = _lists()
+    exclude = {row["_key"], *L["watched"].keys(), *L["hidden"].keys()}
+    rerank = (lambda cand: plot_similarity(row, cand)) if use_plot else None
+    return recommend(idx, df, q, n=n, min_votes=min_votes, exclude_keys=exclude, diversity=diversity,
+                     salt=row["_key"] + salt_extra, pool=40 if use_plot else 60, rerank=rerank)
+
+
+def recommend_for_you(df, idx, *, n=8, diversity=0.7, salt=""):
+    taste = taste_vector(idx)
+    if taste is None:
+        return df.iloc[0:0]
+    L = _lists()
+    exclude = {*L["watched"].keys(), *L["watchlist"].keys(), *L["hidden"].keys()}
+    return recommend(idx, df, taste, n=n, exclude_keys=exclude, diversity=diversity, salt="foryou" + salt)
+
+
+def why_text(seed_genres, cand_genres):
+    shared = sorted(genre_set(seed_genres) & genre_set(cand_genres))
+    return ("Shares: " + ", ".join(shared[:3])) if shared else ""
+
+
+# --------------------------------------------------------------------------
+# TMDB
+# --------------------------------------------------------------------------
+def _headers():
+    try:
+        tok = str(st.secrets["tmdb_token"]).strip()
+    except Exception:
+        return None
+    if tok.lower().startswith("bearer "):
+        tok = tok[7:]
+    return {"accept": "application/json", "Authorization": f"Bearer {tok}"}
+
+
+def missing_secrets():
+    out = []
+    for k in ("tmdb_token", "omdb_key"):
+        try:
+            st.secrets[k]
+        except Exception:
+            out.append(k)
+    return out
+
+
+def _resolve(h, tconst, title, year, is_tv):
+    order = (("tv", "tv_results"), ("movie", "movie_results")) if is_tv else (("movie", "movie_results"), ("tv", "tv_results"))
+    if tconst and str(tconst).startswith("tt"):
+        try:
+            r = requests.get(f"{TMDB}/find/{tconst}", headers=h, timeout=6,
+                             params={"external_source": "imdb_id", "language": "en-US"})
+            if r.ok:
+                j = r.json()
+                for ep, k in order:
+                    if j.get(k):
+                        return ep, j[k][0]
+        except Exception:
+            pass
+    ep = "tv" if is_tv else "movie"
+    try:
+        params = {"query": title, "language": "en-US", "include_adult": "false"}
+        if year is not None and not pd.isna(year):
+            params["first_air_date_year" if is_tv else "year"] = int(year)
+        r = requests.get(f"{TMDB}/search/{ep}", headers=h, params=params, timeout=6)
+        if r.ok and r.json().get("results"):
+            return ep, r.json()["results"][0]
+    except Exception:
+        pass
+    return ep, None
+
+
+def _parse_details(j, ep):
+    credits = j.get("credits") or {}
+    if ep == "tv":
+        directors = [c["name"] for c in (j.get("created_by") or [])]
+    else:
+        directors = [c["name"] for c in credits.get("crew", []) if c.get("job") == "Director"]
+    prov = ((j.get("watch/providers") or {}).get("results") or {}).get("US") or {}
+    runtime = j.get("runtime") or (j.get("episode_run_time") or [None])[0]
+    sims = []
+    for r in ((j.get("recommendations") or {}).get("results") or [])[:8]:
+        sims.append({"title": r.get("title") or r.get("name"), "poster": r.get("poster_path"),
+                     "rating": r.get("vote_average") or 0,
+                     "year": (r.get("release_date") or r.get("first_air_date") or "")[:4]})
+    return {"poster": j.get("poster_path"), "overview": j.get("overview") or "", "tagline": j.get("tagline") or "",
+            "runtime": runtime, "directors": directors[:3], "cast": [c["name"] for c in credits.get("cast", [])[:6]],
+            "stream": [p["provider_name"] for p in prov.get("flatrate", [])],
+            "rent": [p["provider_name"] for p in (prov.get("rent", []) + prov.get("buy", []))][:6],
+            "similar": sims, "tmdb_id": j.get("id"), "endpoint": ep,
+            "seasons": j.get("number_of_seasons"), "episodes": j.get("number_of_episodes"),
+            "status": j.get("status"), "networks": [n["name"] for n in (j.get("networks") or [])[:2]],
+            "first_air": j.get("first_air_date"), "last_air": j.get("last_air_date"),
+            "genres": [g["name"] for g in (j.get("genres") or [])]}
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def fetch_tmdb_details(tconst, title, year, content_type):
+    """One resolve + one details call (credits, providers, similar titles bundled)."""
+    h = _headers()
+    if not h:
+        return {}
+    is_tv = str(content_type).lower() in SERIES_TYPES
+    ep, hit = _resolve(h, tconst, title, year, is_tv)
+    if not hit:
+        return {}
+    try:
+        r = requests.get(f"{TMDB}/{ep}/{hit['id']}", headers=h, timeout=8,
+                         params={"language": "en-US", "append_to_response": "credits,watch/providers,recommendations"})
+        if r.ok:
+            return _parse_details(r.json(), ep)
+    except Exception:
+        pass
+    return {"poster": hit.get("poster_path"), "overview": hit.get("overview") or "", "similar": [],
+            "tmdb_id": hit.get("id"), "endpoint": ep}
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def fetch_tmdb_tv(series_id):
+    h = _headers()
+    if not h:
+        return {}
+    try:
+        r = requests.get(f"{TMDB}/tv/{series_id}", headers=h, timeout=8,
+                         params={"language": "en-US", "append_to_response": "credits,watch/providers,recommendations"})
+        if r.ok:
+            j = r.json()
+            d = _parse_details(j, "tv")
+            d.update({"name": j.get("name"), "rating": j.get("vote_average") or 0, "votes": j.get("vote_count") or 0})
+            return d
+    except Exception:
+        pass
+    return {}
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def _overview(tconst, title, year, content_type):
+    h = _headers()
+    if not h:
+        return ""
+    is_tv = str(content_type).lower() in SERIES_TYPES
+    _, hit = _resolve(h, tconst, title, year, is_tv)
+    return (hit or {}).get("overview", "") or ""
+
+
+def plot_similarity(seed_row, cand_df):
+    """TF-IDF similarity of TMDB plot summaries, scaled 0-1. None if no plot text is available."""
+    seed_text = _overview(seed_row.get("tconst"), seed_row["primaryTitle"], seed_row.get("startYear"), seed_row.get("titleType"))
+    if not seed_text:
+        return None
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        texts = list(ex.map(lambda r: _overview(r.get("tconst"), r["primaryTitle"], r.get("startYear"), r.get("titleType")),
+                            [r for _, r in cand_df.iterrows()]))
+    if not any(texts):
+        return None
+    try:
+        v = TfidfVectorizer(stop_words="english", sublinear_tf=True).fit([seed_text] + texts)
+        M = v.transform(texts)
+        s = np.asarray((M @ v.transform([seed_text]).T).todense()).ravel()
+    except ValueError:
+        return None
+    return np.clip(s / (s.max() + 1e-9), 0, 1)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def tmdb_get_list(path, extra=None):
+    h = _headers()
+    if not h:
+        return []
+    try:
+        r = requests.get(f"{TMDB}{path}", headers=h, timeout=8, params={"language": "en-US", **(extra or {})})
+        if r.ok:
+            return r.json().get("results", [])
     except Exception:
         pass
     return []
 
 
-def render_tmdb_similar_row(tmdb_id: int, content_type: str = "movie") -> None:
-    with st.spinner("🎬 Loading similar titles…"):
-        results = get_tmdb_similar_movies(tmdb_id, content_type)
-    if not results:
+@st.cache_data(ttl=3600, show_spinner=False)
+def tmdb_get_obj(path):
+    h = _headers()
+    if not h:
+        return {}
+    try:
+        r = requests.get(f"{TMDB}{path}", headers=h, timeout=8, params={"language": "en-US"})
+        if r.ok:
+            return r.json()
+    except Exception:
+        pass
+    return {}
+
+
+# --------------------------------------------------------------------------
+# UI building blocks
+# --------------------------------------------------------------------------
+def poster_or_placeholder(path, emoji="🎬", size="w500"):
+    if path:
+        st.image(f"{IMG}/{size}{path}", use_container_width=True)
+    else:
+        st.markdown(f"<div class='placeholder'>{emoji}</div>", unsafe_allow_html=True)
+
+
+def title_card(row, scope, *, why="", context_key=None, hide_button=False):
+    """Compact card with an Open button (and optional Hide)."""
+    key = row["_key"]
+    with st.container(border=True):
+        st.markdown(
+            f"<div class='mc-title' title='{esc(row['primaryTitle'])}'>{esc(row['primaryTitle'])}</div>"
+            f"<div class='mc-meta'>{fmt_rating(row['averageRating'], row['numVotes'])}"
+            f" &nbsp;·&nbsp; {fmt_year(row['startYear'])} &nbsp;·&nbsp; {fmt_compact(row['numVotes'])} votes</div>"
+            f"<div class='mc-sub'>{esc(fmt_genres(row['genres'], 3))}</div>", unsafe_allow_html=True)
+        if why:
+            st.caption(why)
+        if hide_button:
+            c1, c2 = st.columns([3, 2])
+        else:
+            c1, c2 = st.columns([1, 0.001])
+        if c1.button("Open", key=f"{scope}_open_{key}", use_container_width=True):
+            open_title(key)
+        if hide_button and c2.button("🙈", key=f"{scope}_hide_{key}", help="Not interested - hide from recommendations",
+                                      use_container_width=True):
+            hide_title(row)
+            _after_action(context_key)
+
+
+def title_grid(df, scope, cols=3, **kw):
+    rows = [r for _, r in df.iterrows()]
+    for i in range(0, len(rows), cols):
+        cs = st.columns(cols)
+        for c, r in zip(cs, rows[i:i + cols]):
+            with c:
+                title_card(r, scope, **kw)
+
+
+def list_buttons(row, context_key):
+    c1, c2, c3 = st.columns(3)
+    k = row["_key"]
+    if c1.button("✅ In watchlist" if in_list(row, "watchlist") else "➕ Watchlist", key=f"wl_{context_key}_{k}", use_container_width=True):
+        toggle_list(row, "watchlist")
+        _after_action(context_key)
+    if c2.button("👁 Watched ✓" if in_list(row, "watched") else "👁 Mark watched", key=f"wt_{context_key}_{k}", use_container_width=True):
+        toggle_list(row, "watched")
+        _after_action(context_key)
+    if c3.button("🙈 Not interested", key=f"hd_{context_key}_{k}", use_container_width=True,
+                 help="Hide this title from recommendations"):
+        hide_title(row)
+        st.session_state.pop("open_key", None)
+        st.rerun()
+
+
+def render_sidebar_lists(slot):
+    L = _lists()
+    wl, wt, hd = len(L["watchlist"]), len(L["watched"]), len(L["hidden"])
+    with slot:
+        st.markdown("### ❤️ My List")
+        if wl == wt == hd == 0:
+            st.caption("Nothing saved yet. Open a title and add it.")
+            return
+        a, b = st.columns(2)
+        a.markdown(f"<div class='stat-card'><div class='stat-value'>{wl}</div><div class='stat-label'>To watch</div></div>", unsafe_allow_html=True)
+        b.markdown(f"<div class='stat-card'><div class='stat-value'>{wt}</div><div class='stat-label'>Watched</div></div>", unsafe_allow_html=True)
+        if hd:
+            st.caption(f"{hd} hidden from recommendations")
+
+
+# --------------------------------------------------------------------------
+# Detail dialogs
+# --------------------------------------------------------------------------
+_CTX = {}
+
+
+def set_context(catalog, idx):
+    _CTX["catalog"], _CTX["idx"] = catalog, idx
+
+
+def _row_for_key(key):
+    cat, idx = _CTX["catalog"], _CTX["idx"]
+    pos = idx["key_to_pos"].get(key)
+    if pos is not None:
+        return cat.iloc[pos]
+    saved = {**_lists()["watchlist"], **_lists()["watched"]}.get(key)
+    return pd.Series(saved) if saved else None
+
+
+@st.dialog("🎬 Title details", width="large")
+def movie_dialog(key):
+    row = _row_for_key(key)
+    if row is None:
+        st.warning("Couldn't find that title.")
         return
-    st.markdown("### 🍿 More Like This")
-    cols = st.columns(min(4, len(results)))
-    for i, item in enumerate(results[:4]):
-        title    = item.get("title") or item.get("name","Unknown")
-        rating   = item.get("vote_average", 0)
-        year_raw = (item.get("release_date") or item.get("first_air_date") or "")[:4]
-        poster   = item.get("poster_path")
-        overview = item.get("overview","")[:100]
-        with cols[i]:
-            if poster:
-                st.image(f"https://image.tmdb.org/t/p/w185{poster}", use_container_width=True)
-            st.markdown(f"""
-            <div style="color:#FF6B6B;font-weight:700;font-size:.85rem;
-                        overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
-                 title="{title}">{title}</div>
-            <div style="color:#FFE66D;font-size:.78rem;">⭐ {rating:.1f} · {year_raw}</div>
-            <div style="color:#9ca3af;font-size:.72rem;margin-top:.2rem;">{overview}…</div>
-            """, unsafe_allow_html=True)
+    cat, idx = _CTX["catalog"], _CTX["idx"]
+    with st.spinner("Loading details..."):
+        d = fetch_tmdb_details(row.get("tconst"), row["primaryTitle"], row.get("startYear"), row.get("titleType"))
 
-
-# ─────────────────────────────────────────────────────────────
-# D) PAGINATED SEARCH
-# ─────────────────────────────────────────────────────────────
-
-PAGE_SIZE = 12
-
-
-def search_movies_df(
-    df: pd.DataFrame,
-    query: str,
-    genre_filter: str  = "All",
-    lang_filter:  str  = "All",
-    year_range:   tuple = (1900, 2025),
-    min_rating:   float = 0.0,
-    content_type: str  = "All",
-) -> pd.DataFrame:
-    result = df.copy()
-    if query and query.strip():
-        q    = query.strip().lower()
-        mask = result["primaryTitle"].str.lower().str.contains(q, na=False)
-        result = result[mask]
-    if genre_filter != "All":
-        result = result[result["genres"].str.contains(genre_filter, na=False)]
-    if lang_filter != "All":
-        result = result[result["language"] == lang_filter]
-    if content_type not in ("All", ""):
-        type_map = {"Movies":"movie","TV Series":"tvseries"}
-        if content_type in type_map:
-            result = result[result["titleType"] == type_map[content_type]]
-    result = result[
-        result["startYear"].between(year_range[0], year_range[1]) &
-        (result["averageRating"] >= min_rating)
-    ]
-    return result.sort_values("averageRating", ascending=False)
-
-
-def render_search_bar(key_prefix: str = "search") -> str:
-    st.markdown("""
-    <style>
-    div[data-testid="stTextInput"] input {
-        background:rgba(255,255,255,.06)!important;
-        border:1.5px solid rgba(255,107,107,.35)!important;
-        border-radius:10px!important;
-        color:#e8e8e8!important;
-        font-size:1rem!important;
-        padding:.6rem 1rem!important;
-    }
-    div[data-testid="stTextInput"] input:focus {
-        border-color:#FF6B6B!important;
-        box-shadow:0 0 0 3px rgba(255,107,107,.15)!important;
-    }
-    </style>
-    """, unsafe_allow_html=True)
-    return st.text_input(
-        "🔍 Search titles…",
-        placeholder="e.g. Inception, The Dark Knight, Parasite",
-        key=f"{key_prefix}_input",
-        label_visibility="collapsed",
-    )
-
-
-def render_filter_row(df: pd.DataFrame, key_prefix: str = "filter") -> tuple:
-    all_genres = sorted({
-        g.strip()
-        for genres in df["genres"].dropna()
-        for g in genres.split(",")
-        if g.strip()
-    })
-    all_langs = ["All"] + sorted(df["language"].dropna().unique().tolist())
-    col1, col2, col3, col4 = st.columns([2, 2, 1, 2])
-    with col1:
-        genre = st.selectbox("Genre", ["All"] + all_genres, key=f"{key_prefix}_genre")
-    with col2:
-        lang  = st.selectbox("Language", all_langs, key=f"{key_prefix}_lang")
-    with col3:
-        min_r = st.number_input("Min ⭐", min_value=0.0, max_value=10.0,
-                                value=6.0, step=0.5, format="%.1f", key=f"{key_prefix}_rating")
-    with col4:
-        cur_year  = int(df["startYear"].max()) if not df.empty else 2025
-        year_range = st.slider("Year range", min_value=1900, max_value=cur_year,
-                               value=(1990, cur_year), key=f"{key_prefix}_year")
-    return genre, lang, min_r, year_range
-
-
-def paginate(df: pd.DataFrame, key_prefix: str = "page") -> pd.DataFrame:
-    total = len(df)
-    if total == 0:
-        return df
-    total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
-    if f"{key_prefix}_num" not in st.session_state:
-        st.session_state[f"{key_prefix}_num"] = 1
-    page_num = max(1, min(st.session_state[f"{key_prefix}_num"], total_pages))
-    start    = (page_num - 1) * PAGE_SIZE
-    end      = start + PAGE_SIZE
-
-    col_info, col_prev, col_jump, col_next = st.columns([3, 1, 1, 1])
-    with col_info:
+    left, right = st.columns([1, 2])
+    with left:
+        poster_or_placeholder(d.get("poster"))
+    with right:
+        runtime = d.get("runtime") or row.get("runtimeMinutes")
+        rt = f"{int(runtime)} min" if runtime and not pd.isna(runtime) else "-"
         st.markdown(
-            f"<span style='color:#9ca3af;font-size:.85rem;'>"
-            f"Showing {start+1}–{min(end,total)} of "
-            f"<b style='color:#FF6B6B'>{total:,}</b> results</span>",
-            unsafe_allow_html=True,
-        )
-    with col_prev:
-        if st.button("◀ Prev", key=f"{key_prefix}_prev", disabled=(page_num <= 1)):
-            st.session_state[f"{key_prefix}_num"] = page_num - 1
-            st.rerun()
-    with col_jump:
+            f"<div class='big-title'>{esc(row['primaryTitle'])}</div>"
+            f"<div class='big-rating'>{fmt_rating(row['averageRating'], row['numVotes'])}/10 "
+            f"<span style='color:#9ca3af;font-weight:400;font-size:.85rem'>({int(row['numVotes']):,} votes)</span></div>"
+            + (f"<div style='color:#9ca3af;font-style:italic'>{esc(d['tagline'])}</div>" if d.get("tagline") else "")
+            + "<div class='meta-grid'>"
+            f"<div class='meta-box'><div class='meta-label'>YEAR</div><div class='meta-value'>{fmt_year(row['startYear'])}</div></div>"
+            f"<div class='meta-box'><div class='meta-label'>LANGUAGE</div><div class='meta-value'>{esc(row['language'])}</div></div>"
+            f"<div class='meta-box'><div class='meta-label'>RUNTIME</div><div class='meta-value'>{rt}</div></div>"
+            f"<div class='meta-box'><div class='meta-label'>GENRES</div><div class='meta-value'>{esc(fmt_genres(row['genres'], 3))}</div></div>"
+            "</div>", unsafe_allow_html=True)
+        if d.get("directors"):
+            st.markdown(f"**Director:** {', '.join(d['directors'])}")
+        if d.get("cast"):
+            st.markdown(f"**Cast:** {', '.join(d['cast'][:5])}")
+
+    plot = d.get("overview") or "A plot summary isn't available for this title yet."
+    st.markdown(f"<div class='plot'>{esc(plot)}</div>", unsafe_allow_html=True)
+    if d.get("stream") or d.get("rent"):
+        chips = "".join(f"<span class='chip'>{esc(p)}</span>" for p in d.get("stream", []))
+        st.markdown("**Where to watch (US)**<br>" + chips, unsafe_allow_html=True)
+        if d.get("rent"):
+            st.caption("Rent / buy: " + ", ".join(d["rent"]))
+
+    list_buttons(row, key)
+
+    # ----- recommendations -------------------------------------------------
+    st.divider()
+    st.markdown(f"### 🎯 Because you viewed **{esc(row['primaryTitle'])}**")
+    with st.expander("⚙️ Tune recommendations"):
+        diversity = st.slider("Variety  ←  more varied | more similar  →", 0.3, 1.0, 0.65, 0.05, key=f"div_{key}")
+        n = st.select_slider("How many", [4, 8, 12, 16], value=8, key=f"n_{key}")
+        min_votes = st.select_slider("Ignore titles with fewer votes than", [0, 100, 500, 1000, 5000], value=500, key=f"mv_{key}")
+        use_plot = st.checkbox("Also compare plot summaries (slower, needs TMDB)", key=f"plot_{key}")
+        shuffle = st.button("🔀 Show me different ones", key=f"shuf_{key}")
+        if shuffle:
+            st.session_state[f"salt_{key}"] = st.session_state.get(f"salt_{key}", 0) + 1
+    salt = str(st.session_state.get(f"salt_{key}", 0))
+    with st.spinner("Finding recommendations..."):
+        recs = recommend_for_title(row, cat, idx, n=n, diversity=diversity, min_votes=min_votes,
+                                   use_plot=use_plot, salt_extra=salt)
+    if recs.empty:
+        st.info("No recommendations match these settings. Try lowering the vote threshold.")
+    else:
+        if _lists()["watched"] or _lists()["watchlist"]:
+            st.caption("Blended with your watch history.")
+        for i in range(0, len(recs), 4):
+            cs = st.columns(4)
+            for c, (_, r) in zip(cs, recs.iloc[i:i + 4].iterrows()):
+                with c:
+                    title_card(r, f"rec_{key}", why=why_text(row["genres"], r["genres"]), context_key=key, hide_button=True)
+
+    if d.get("similar"):
+        st.divider()
+        st.markdown("### 🍿 More like this (TMDB)")
+        cs = st.columns(4)
+        for c, s in zip(cs, d["similar"][:4]):
+            with c:
+                if s.get("poster"):
+                    st.image(f"{IMG}/w185{s['poster']}", use_container_width=True)
+                st.caption(f"**{s['title']}** · {s['year']}" + (f" · ⭐ {s['rating']:.1f}" if s["rating"] else ""))
+
+
+@st.dialog("📺 Series details", width="large")
+def tv_dialog(series_id):
+    with st.spinner("Loading series..."):
+        d = fetch_tmdb_tv(series_id)
+    if not d:
+        st.warning("Couldn't load this series right now.")
+        return
+    left, right = st.columns([1, 2])
+    with left:
+        poster_or_placeholder(d.get("poster"), "📺")
+    with right:
+        rating = f"⭐ {d['rating']:.1f}/10" if d.get("rating") else "Not yet rated"
         st.markdown(
-            f"<div style='text-align:center;color:#e8e8e8;padding-top:.4rem'>"
-            f"Page {page_num}/{total_pages}</div>",
-            unsafe_allow_html=True,
-        )
-    with col_next:
-        if st.button("Next ▶", key=f"{key_prefix}_next", disabled=(page_num >= total_pages)):
-            st.session_state[f"{key_prefix}_num"] = page_num + 1
-            st.rerun()
+            f"<div class='big-title'>{esc(d.get('name', 'Unknown'))}</div><div class='big-rating'>{rating}</div>"
+            "<div class='meta-grid'>"
+            f"<div class='meta-box'><div class='meta-label'>FIRST AIRED</div><div class='meta-value'>{esc(d.get('first_air') or '-')}</div></div>"
+            f"<div class='meta-box'><div class='meta-label'>SEASONS</div><div class='meta-value'>{d.get('seasons') or '-'}</div></div>"
+            f"<div class='meta-box'><div class='meta-label'>EPISODES</div><div class='meta-value'>{d.get('episodes') or '-'}</div></div>"
+            f"<div class='meta-box'><div class='meta-label'>STATUS</div><div class='meta-value'>{esc(d.get('status') or '-')}</div></div>"
+            "</div>", unsafe_allow_html=True)
+        st.markdown(f"**Genres:** {', '.join(d.get('genres', [])) or '-'}")
+        if d.get("networks"):
+            st.markdown(f"**Network:** {', '.join(d['networks'])}")
+        if d.get("cast"):
+            st.markdown(f"**Cast:** {', '.join(d['cast'][:5])}")
+    st.markdown(f"<div class='plot'>{esc(d.get('overview') or 'No description available.')}</div>", unsafe_allow_html=True)
+    if d.get("stream"):
+        st.markdown("**Where to watch (US)**<br>" + "".join(f"<span class='chip'>{esc(p)}</span>" for p in d["stream"]), unsafe_allow_html=True)
+    if d.get("similar"):
+        st.markdown("### 🍿 More like this")
+        cs = st.columns(4)
+        for c, s in zip(cs, d["similar"][:4]):
+            with c:
+                if s.get("poster"):
+                    st.image(f"{IMG}/w185{s['poster']}", use_container_width=True)
+                st.caption(f"**{s['title']}** · {s['year']}")
 
-    return df.iloc[start:end]
 
-
-def reset_page(key_prefix: str = "page") -> None:
-    st.session_state[f"{key_prefix}_num"] = 1
-
-
-# ─────────────────────────────────────────────────────────────
-# SECRETS VALIDATION
-# ─────────────────────────────────────────────────────────────
-
-def check_secrets() -> bool:
-    missing = []
-    for key in ("tmdb_token", "omdb_key"):
-        try:
-            _ = st.secrets[key]
-        except (KeyError, FileNotFoundError):
-            missing.append(key)
-    if missing:
-        st.error(
-            f"⚠️ **Missing API secrets:** `{', '.join(missing)}`\n\n"
-            "Add them to `.streamlit/secrets.toml`:\n"
-            "```toml\ntmdb_token = \"Bearer eyJ...\"\nomdb_key = \"abc123\"\n```",
-            icon="🔑",
-        )
-        return False
-    return True
+def show_pending_dialogs():
+    """Call at the END of the script so a click made earlier in the same run can open its dialog."""
+    tv = st.session_state.pop("open_tv", None)
+    key = st.session_state.pop("open_key", None)
+    if tv:
+        tv_dialog(tv)
+    elif key:
+        movie_dialog(key)
