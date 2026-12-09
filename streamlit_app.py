@@ -52,7 +52,7 @@ st.markdown(
 
 with st.sidebar:
     st.markdown("### 📌 Navigation")
-    page = st.radio("Navigation", ["🏠 Home", "🎬 Movies", "📺 TV Series", "🇮🇳 Indian", "❤️ My List", "📊 Analytics"],
+    page = st.radio("Navigation", ["🏠 Home", "🎬 Movies", "📺 TV Series", "📅 Upcoming", "🇮🇳 Indian", "❤️ My List", "📊 Analytics"],
                     label_visibility="collapsed", key="nav")
     st.divider()
     c1, c2 = st.columns(2)
@@ -159,6 +159,17 @@ if page == "🏠 Home":
         st.caption("Drawn from the 300 best-rated well-known titles for this mood. Hit Shuffle for a fresh set.")
 
     st.divider()
+    h1, h2 = st.columns([5, 1])
+    h1.markdown("## 📅 Coming soon")
+    h2.button("See all", key="up_all", use_container_width=True,
+              on_click=lambda: st.session_state.update(nav="📅 Upcoming"))
+    soon, _ = im.upcoming_cached("", "popularity.desc", "All", "", 1)
+    if soon:
+        im.upcoming_grid(soon[:4], "home")
+    else:
+        st.caption("Upcoming releases need a TMDB token in your app secrets.")
+
+    st.divider()
     st.markdown("## 🔥 Trending today")
     trending = im.tmdb_get_list("/trending/all/day")
     if trending:
@@ -213,6 +224,34 @@ elif page == "📺 TV Series":
     with t2:
         browse(catalog, "tvlib", "tv")
 
+elif page == "📅 Upcoming":
+    st.markdown("## 📅 Upcoming movies")
+    st.caption("Not out yet. Open one to watch the trailer, and bookmark it to your watchlist.")
+    f1, f2, f3, f4 = st.columns(4)
+    region = f1.selectbox("Release region", list(im.UP_REGIONS), key="up_region")
+    genre = f2.selectbox("Genre", ["All"] + list(im.GENRE_IDS), key="up_genre")
+    lang = f3.selectbox("Language", list(im.UP_LANGS), key="up_lang")
+    order = f4.selectbox("Order", ["Most anticipated", "Soonest first"], key="up_order")
+    sig = (region, genre, lang, order)
+    if st.session_state.get("up_sig") != sig:
+        st.session_state["up_sig"], st.session_state["up_page"] = sig, 1
+    page_no = st.session_state.get("up_page", 1)
+    with st.spinner("Loading upcoming releases..."):
+        items, total = im.upcoming_cached(im.UP_REGIONS[region], "popularity.desc" if order.startswith("Most") else "primary_release_date.asc",
+                                          genre, im.UP_LANGS[lang], page_no)
+    if not items:
+        st.info("Nothing found. Try another region, genre or language (or check the TMDB token in your app secrets).")
+    else:
+        im.upcoming_grid(items, "upc")
+        p1, p2, p3 = st.columns([1, 2, 1])
+        if p1.button("◀ Prev", disabled=page_no <= 1, key="up_prev", use_container_width=True):
+            st.session_state["up_page"] = page_no - 1
+            st.rerun()
+        p2.markdown(f"<div style='text-align:center;padding-top:.4rem'>Page {page_no} of {total}</div>", unsafe_allow_html=True)
+        if p3.button("Next ▶", disabled=page_no >= total, key="up_next", use_container_width=True):
+            st.session_state["up_page"] = page_no + 1
+            st.rerun()
+
 elif page == "🇮🇳 Indian":
     st.markdown("## 🇮🇳 Indian Cinema")
     browse(indian_df, "indian", "movie", allow_everything=True)
@@ -228,6 +267,10 @@ elif page == "❤️ My List":
                 st.info("Empty. Open any title and use the buttons to add it.")
                 continue
             df = pd.DataFrame(items)
+            for col_ in ("wr", "startYear", "averageRating", "numVotes", "primaryTitle", "genres", "release_date", "_upcoming"):
+                if col_ not in df.columns:
+                    df[col_] = np.nan
+            df["_upcoming"] = df["_upcoming"].astype(object)
             sort_by = st.selectbox("Sort", ["Best overall (weighted)", "Newest first", "Title A-Z"], key=f"mls_{name}")
             col, asc = im.SORT_OPTIONS[sort_by]
             df = df.sort_values(col, ascending=asc)
