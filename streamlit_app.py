@@ -62,7 +62,7 @@ with st.sidebar:
     list_slot = st.container()
     missing = im.missing_secrets()
     if missing:
-        st.warning(f"Missing secrets: {', '.join(missing)}. Posters, plots and streaming info are disabled.")
+        st.warning("Posters, trailers and streaming info are unavailable right now.")
 
 hidden = im.hidden_keys()
 
@@ -167,7 +167,7 @@ if page == "🏠 Home":
     if soon:
         im.upcoming_grid(soon[:4], "home")
     else:
-        st.caption("Upcoming releases need a TMDB token in your app secrets.")
+        st.caption("Upcoming releases are unavailable right now.")
 
     st.divider()
     st.markdown("## 🔥 Trending today")
@@ -180,7 +180,7 @@ if page == "🏠 Home":
                 st.markdown(f"**{im.esc(item.get('title') or item.get('name') or '?')}**")
                 st.caption(f"⭐ {score:.1f}" if score else "Not yet rated")
     else:
-        st.caption("Trending titles need a TMDB token in your app secrets.")
+        st.caption("Trending titles are unavailable right now.")
 
     st.divider()
     st.markdown("## 🎬 Search movie collections")
@@ -210,7 +210,7 @@ elif page == "📺 TV Series":
     with t1:
         tv = im.tmdb_get_list("/discover/tv", {"sort_by": "popularity.desc", "include_adult": "false"})
         if not tv:
-            st.info("Trending series need a TMDB token in your app secrets.")
+            st.info("Trending series are unavailable right now.")
         for i in range(0, len(tv[:12]), 4):
             for c, item in zip(st.columns(4), tv[i:i + 4]):
                 with c:
@@ -245,7 +245,7 @@ elif page == "📅 Upcoming":
         else:
             items, total = im.released_cached(im.UP_REGIONS[region], genre, im.UP_LANGS[lang], page_no)
     if not items:
-        st.info("Nothing found. Try another region, genre or language (or check the TMDB token in your app secrets).")
+        st.info("Nothing found. Try another region, genre or language.")
     else:
         im.upcoming_grid(items, "upc")
         p1, p2, p3 = st.columns([1, 2, 1])
@@ -258,43 +258,82 @@ elif page == "📅 Upcoming":
             st.rerun()
 
 elif page == "🇮🇳 Indian":
+    import datetime as _dt
+    TODAY = _dt.date.today()
     st.markdown("## 🇮🇳 Indian Cinema")
-    t_live, t_lib = st.tabs(["🌐 All Indian movies (live)", "📚 From the CineMatch library"])
-    with t_live:
-        st.caption("Pulled live from TMDB, so it covers every Indian language, including new releases. Open a title for its trailer.")
-        g1, g2, g3, g4 = st.columns(4)
-        ilang = g1.selectbox("Language", list(im.INDIAN_LANGS), key="in_lang")
-        igenre = g2.selectbox("Genre", ["All"] + list(im.GENRE_IDS), key="in_genre")
-        isort = g3.selectbox("Sort by", ["Most popular", "Top rated", "Newest first", "Oldest first"], key="in_sort")
-        this_year = pd.Timestamp.today().year
-        iyears = g4.slider("Release year", 1930, this_year + 2, (1930, this_year + 2), key="in_years")
-        sort_key = {"Most popular": "popularity.desc", "Top rated": "vote_average.desc",
-                    "Newest first": "primary_release_date.desc", "Oldest first": "primary_release_date.asc"}[isort]
-        d_from = None if iyears[0] == 1930 else f"{iyears[0]}-01-01"
-        d_to = None if iyears[1] == this_year + 2 else f"{iyears[1]}-12-31"
-        if isort == "Newest first" and d_to is None:                  # newest *released*; upcoming ones live on the Upcoming page
-            d_to = pd.Timestamp.today().date().isoformat()
-        sig = (ilang, igenre, isort, iyears)
-        if st.session_state.get("in_sig") != sig:
-            st.session_state["in_sig"], st.session_state["in_page"] = sig, 1
-        ipage = st.session_state.get("in_page", 1)
-        with st.spinner("Loading Indian movies..."):
-            items, total = im.discover_cached(sort_key, igenre, im.INDIAN_LANGS[ilang], "", d_from, d_to,
-                                              "IN" if not im.INDIAN_LANGS[ilang] else "", 200 if isort == "Top rated" else 0, ipage)
+    st.caption("Bollywood, Tollywood, Kollywood, Mollywood and every regional industry in one place.")
+    c1, c2 = st.columns(2)
+    ilang = c1.selectbox("Language", list(im.INDIAN_LANGS), key="in_lang")
+    igenre = c2.selectbox("Genre", ["All"] + list(im.GENRE_IDS), key="in_genre")
+    LANG, ORIGIN = im.INDIAN_LANGS[ilang], ("IN" if not im.INDIAN_LANGS[ilang] else "")
+    iso = lambda d: d.isoformat()
+
+    def disc(sort, d_from=None, d_to=None, votes=0, page=1):
+        return im.discover_cached(sort, igenre, LANG, "", d_from, d_to, ORIGIN, votes, page)
+
+    def paged(prefix, fetch, sig=()):
+        """Grid + Prev/Next for any `fetch(page) -> (items, total_pages)`."""
+        full = (prefix, ilang, igenre) + tuple(sig)
+        if st.session_state.get(f"{prefix}_sig") != full:
+            st.session_state[f"{prefix}_sig"], st.session_state[f"{prefix}_pg"] = full, 1
+        pg = st.session_state.get(f"{prefix}_pg", 1)
+        with st.spinner("Loading..."):
+            items, total = fetch(pg)
         if not items:
-            st.info("Nothing found for these filters. Try widening them (or check the TMDB token in your app secrets).")
+            st.info("Nothing found for these filters. Try widening them.")
+            return
+        im.upcoming_grid(items, prefix)
+        a, b, c = st.columns([1, 2, 1])
+        if a.button("◀ Prev", disabled=pg <= 1, key=f"{prefix}_prev", use_container_width=True):
+            st.session_state[f"{prefix}_pg"] = pg - 1
+            st.rerun()
+        b.markdown(f"<div style='text-align:center;padding-top:.4rem'>Page {pg} of {total:,}</div>", unsafe_allow_html=True)
+        if c.button("Next ▶", disabled=pg >= total, key=f"{prefix}_next", use_container_width=True):
+            st.session_state[f"{prefix}_pg"] = pg + 1
+            st.rerun()
+
+    hot, _ = disc("popularity.desc", iso(TODAY - _dt.timedelta(days=120)), iso(TODAY))
+    if hot:
+        st.markdown("### ⭐ Spotlight")
+        im.spotlight(hot[0], "ind")
+
+    tabs = st.tabs(["🔥 Trending", "🆕 New releases", "📅 Coming soon", "⭐ Top rated", "🏆 All-time popular", "🎭 By language", "🔎 Browse & search"])
+    with tabs[0]:
+        st.markdown("#### Trending in the last 4 months")
+        paged("in_tr", lambda pg: disc("popularity.desc", iso(TODAY - _dt.timedelta(days=120)), iso(TODAY), 0, pg))
+    with tabs[1]:
+        st.markdown("#### Released in the last 90 days")
+        paged("in_new", lambda pg: disc("primary_release_date.desc", iso(TODAY - _dt.timedelta(days=90)), iso(TODAY), 0, pg))
+    with tabs[2]:
+        st.markdown("#### Coming soon")
+        paged("in_up", lambda pg: disc("primary_release_date.asc", iso(TODAY + _dt.timedelta(days=1)), iso(TODAY + _dt.timedelta(days=730)), 0, pg))
+    with tabs[3]:
+        st.markdown("#### Highest rated (with at least 200 votes)")
+        paged("in_top", lambda pg: disc("vote_average.desc", None, iso(TODAY), 200, pg))
+    with tabs[4]:
+        st.markdown("#### Most popular of all time")
+        paged("in_pop", lambda pg: disc("popularity.desc", None, iso(TODAY), 100, pg))
+    with tabs[5]:
+        st.caption("A quick look at each industry. Pick a language at the top to explore one in depth.")
+        for name, code in list(im.INDIAN_LANGS.items())[1:9]:
+            res, _ = im.discover_cached("popularity.desc", igenre, code, "", iso(TODAY - _dt.timedelta(days=730)), iso(TODAY), "", 0, 1)
+            if res:
+                st.markdown(f"#### {name}")
+                im.upcoming_grid(res[:4], f"in_l_{code}")
+    with tabs[6]:
+        q = st.text_input("Search Indian movies by title", placeholder="e.g. Dangal, RRR, Drishyam, Premam", key="in_q")
+        if q.strip():
+            paged("in_s", lambda pg: im.search_indian_cached(q.strip(), pg), sig=(q.strip(),))
         else:
-            im.upcoming_grid(items, "indl")
-            q1, q2, q3 = st.columns([1, 2, 1])
-            if q1.button("◀ Prev", disabled=ipage <= 1, key="in_prev", use_container_width=True):
-                st.session_state["in_page"] = ipage - 1
-                st.rerun()
-            q2.markdown(f"<div style='text-align:center;padding-top:.4rem'>Page {ipage} of {total:,}</div>", unsafe_allow_html=True)
-            if q3.button("Next ▶", disabled=ipage >= total, key="in_next", use_container_width=True):
-                st.session_state["in_page"] = ipage + 1
-                st.rerun()
-    with t_lib:
-        browse(indian_df, "indian", "movie", allow_everything=True)
+            this_year = TODAY.year
+            f1, f2 = st.columns(2)
+            isort = f1.selectbox("Sort by", ["Most popular", "Top rated", "Newest first", "Oldest first"], key="in_sort")
+            iyears = f2.slider("Release year", 1930, this_year, (1930, this_year), key="in_years")
+            sort_key = {"Most popular": "popularity.desc", "Top rated": "vote_average.desc",
+                        "Newest first": "primary_release_date.desc", "Oldest first": "primary_release_date.asc"}[isort]
+            d_from = None if iyears[0] == 1930 else f"{iyears[0]}-01-01"
+            d_to = iso(TODAY) if iyears[1] == this_year else f"{iyears[1]}-12-31"
+            paged("in_all", lambda pg: disc(sort_key, d_from, d_to, 100 if isort == "Top rated" else 0, pg), sig=(isort, iyears))
 
 elif page == "❤️ My List":
     L = im._lists()
