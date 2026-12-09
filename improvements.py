@@ -60,7 +60,7 @@ div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stV
   background:linear-gradient(180deg,#1a1f3a,#0f1429); border:1px solid rgba(255,107,107,.25); border-radius:12px; }
 .mc-title { color:#FF6B6B; font-weight:700; font-size:.95rem; line-height:1.25; min-height:2.4em;
             display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
-.mc-meta { color:#FFE66D; font-size:.82rem; margin-top:.15rem; }
+.mc-meta { color:#FFE66D; font-size:.8rem; margin-top:.15rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .mc-sub  { color:#9ca3af; font-size:.76rem; margin-top:.15rem; min-height:1.1em;
            overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .chip { display:inline-block; background:rgba(78,205,196,.18); color:#4ECDC4; padding:3px 10px; border-radius:6px;
@@ -351,6 +351,7 @@ def build_index(_df: pd.DataFrame, version: int):
     pop = ((lv - lv.min()) / (lv.max() - lv.min() + 1e-9)).astype(np.float32)
     return {"X": X, "vec": vec, "quality": quality, "pop": pop,
             "votes": _df["numVotes"].to_numpy(), "rating": _df["averageRating"].to_numpy(),
+            "is_series": _df["_type"].isin(SERIES_TYPES).to_numpy(),
             "key_to_pos": dict(zip(_df["_key"], range(len(_df))))}
 
 
@@ -396,7 +397,7 @@ def _mmr(rel, S, n, lam):
 
 
 def recommend(idx, df, qvec, *, n=8, min_votes=500, min_rating=5.5, exclude_keys=(), diversity=0.65,
-              salt="", pool=60, rerank=None):
+              salt="", pool=60, rerank=None, series=None):
     """Hybrid recommendation. diversity: 1.0 = pure relevance, lower = more varied."""
     if qvec is None:
         return df.iloc[0:0]
@@ -406,6 +407,8 @@ def recommend(idx, df, qvec, *, n=8, min_votes=500, min_rating=5.5, exclude_keys
     score = score + rng.random(len(score)) * 0.03          # per-seed variety among near-identical titles
 
     ok = (idx["votes"] >= min_votes) & (idx["rating"] >= min_rating)
+    if series is not None:                                  # a movie's recommendations stay movies (and series stay series)
+        ok &= idx["is_series"] == series
     for k in exclude_keys:
         p = idx["key_to_pos"].get(k)
         if p is not None:
@@ -440,8 +443,9 @@ def recommend_for_title(row, df, idx, *, n=8, diversity=0.65, min_votes=500, use
     L = _lists()
     exclude = {row["_key"], *L["watched"].keys(), *L["hidden"].keys()}
     rerank = (lambda cand: plot_similarity(row, cand)) if use_plot else None
+    series = str(row.get("titleType", "")).lower() in SERIES_TYPES
     return recommend(idx, df, q, n=n, min_votes=min_votes, exclude_keys=exclude, diversity=diversity,
-                     salt=row["_key"] + salt_extra, pool=40 if use_plot else 60, rerank=rerank)
+                     salt=row["_key"] + salt_extra, pool=40 if use_plot else 60, rerank=rerank, series=series)
 
 
 def recommend_for_you(df, idx, *, n=8, diversity=0.7, salt=""):
@@ -644,18 +648,21 @@ def title_card(row, scope, *, why="", context_key=None, hide_button=False):
         st.markdown(
             f"<div class='mc-title' title='{esc(row['primaryTitle'])}'>{esc(row['primaryTitle'])}</div>"
             f"<div class='mc-meta'>{fmt_rating(row['averageRating'], row['numVotes'])}"
-            f" &nbsp;·&nbsp; {fmt_year(row['startYear'])} &nbsp;·&nbsp; {fmt_compact(row['numVotes'])} votes</div>"
+            f" &nbsp;·&nbsp; {fmt_year(row['startYear'])} &nbsp;·&nbsp; 👥 {fmt_compact(row['numVotes'])}</div>"
             f"<div class='mc-sub'>{esc(fmt_genres(row['genres'], 3))}</div>", unsafe_allow_html=True)
         if why:
             st.caption(why)
         if hide_button:
             c1, c2 = st.columns([3, 2])
+            opened = c1.button("Open", key=f"{scope}_open_{key}", use_container_width=True)
+            hidden_now = c2.button("🙈", key=f"{scope}_hide_{key}", help="Not interested - hide from recommendations",
+                                   use_container_width=True)
         else:
-            c1, c2 = st.columns([1, 0.001])
-        if c1.button("Open", key=f"{scope}_open_{key}", use_container_width=True):
+            opened = st.button("Open", key=f"{scope}_open_{key}", use_container_width=True)
+            hidden_now = False
+        if opened:
             open_title(key)
-        if hide_button and c2.button("🙈", key=f"{scope}_hide_{key}", help="Not interested - hide from recommendations",
-                                      use_container_width=True):
+        if hidden_now:
             hide_title(row)
             _after_action(context_key)
 
