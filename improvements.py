@@ -658,36 +658,60 @@ UP_LANGS = {"Any language": "", "English": "en", "Hindi": "hi", "Tamil": "ta", "
             "Kannada": "kn", "Marathi": "mr", "Korean": "ko", "Japanese": "ja"}
 
 
-def upcoming_movies(region="", sort="popularity.desc", genre="All", lang="", page=1):
-    """Movies releasing from today onward (TMDB discover). Returns (results, total_pages)."""
+def discover_movies(sort="popularity.desc", genre="All", lang="", region="", date_from=None, date_to=None,
+                    origin="", min_votes=0, page=1):
+    """TMDB discover for movies. Dates are ISO strings (inclusive). Returns (results, total_pages)."""
     h = _headers()
     if not h:
         return [], 0
-    today = dt.date.today()
-    params = {"language": "en-US", "include_adult": "false", "page": int(page), "sort_by": sort,
-              "primary_release_date.gte": today.isoformat(),
-              "primary_release_date.lte": (today + dt.timedelta(days=730)).isoformat()}
+    params = {"language": "en-US", "include_adult": "false", "page": int(page), "sort_by": sort}
+    gte, lte = ("release_date.gte", "release_date.lte") if region else ("primary_release_date.gte", "primary_release_date.lte")
     if region:
-        params.update({"region": region, "with_release_type": "2|3", "release_date.gte": today.isoformat()})
-        params.pop("primary_release_date.gte")
+        params.update({"region": region, "with_release_type": "2|3"})
+    if date_from:
+        params[gte] = date_from
+    if date_to:
+        params[lte] = date_to
     if genre != "All":
         params["with_genres"] = GENRE_IDS[genre]
     if lang:
         params["with_original_language"] = lang
+    if origin:
+        params["with_origin_country"] = origin
+    if min_votes:
+        params["vote_count.gte"] = int(min_votes)
     try:
         r = requests.get(f"{TMDB}/discover/movie", headers=h, params=params, timeout=8)
         if r.ok:
             j = r.json()
             res = [x for x in j.get("results", []) if x.get("release_date")]
-            return res, min(int(j.get("total_pages") or 1), 50)
+            return res, min(int(j.get("total_pages") or 1), 500)
     except Exception:
         pass
     return [], 0
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
+def discover_cached(sort, genre, lang, region, date_from, date_to, origin, min_votes, page):
+    return discover_movies(sort, genre, lang, region, date_from, date_to, origin, min_votes, page)
+
+
 def upcoming_cached(region, sort, genre, lang, page):
-    return upcoming_movies(region, sort, genre, lang, page)
+    """Releases from today to 2 years out. Dates are computed on every run, so released titles drop off by themselves."""
+    today = dt.date.today()
+    return discover_cached(sort, genre, lang, region, today.isoformat(), (today + dt.timedelta(days=730)).isoformat(), "", 0, page)
+
+
+def released_cached(region, genre, lang, page, days=45):
+    """Movies that came out in the last `days` days, most popular first."""
+    today = dt.date.today()
+    return discover_cached("popularity.desc", genre, lang, region, (today - dt.timedelta(days=days)).isoformat(),
+                           today.isoformat(), "", 0, page)
+
+
+INDIAN_LANGS = {"All Indian languages": "", "Hindi": "hi", "Tamil": "ta", "Telugu": "te", "Malayalam": "ml", "Kannada": "kn",
+                "Bengali": "bn", "Marathi": "mr", "Punjabi": "pa", "Gujarati": "gu", "Bhojpuri": "bho", "Odia": "or",
+                "Assamese": "as", "Urdu": "ur"}
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
@@ -715,7 +739,8 @@ def upcoming_row(item) -> pd.Series:
     return pd.Series({"_key": f"tmdb:{item['id']}", "tconst": None, "titleType": "movie",
                       "primaryTitle": item.get("title") or item.get("original_title") or "?",
                       "startYear": float(rd[:4]) if rd[:4].isdigit() else np.nan, "genres": ", ".join(names),
-                      "averageRating": np.nan, "numVotes": np.nan, "language": item.get("original_language") or "",
+                      "averageRating": item.get("vote_average") or np.nan, "numVotes": item.get("vote_count") or np.nan,
+                      "language": item.get("original_language") or "",
                       "runtimeMinutes": np.nan, "mood": "", "wr": np.nan,
                       "_upcoming": True, "release_date": rd, "poster": item.get("poster_path"), "tmdb_id": item["id"]})
 
@@ -742,6 +767,15 @@ def release_label(rd) -> str:
     return f"{nice} · out now"
 
 
+def _tmdb_meta(row) -> str:
+    """Future release -> date + countdown; already out -> rating + year (+ votes)."""
+    rl = release_label(row["release_date"])
+    if "out now" in rl and pd.notna(row["numVotes"]) and float(row["numVotes"] or 0) > 0:
+        return (f"{fmt_rating(row['averageRating'], row['numVotes'])} &nbsp;·&nbsp; {fmt_year(row['startYear'])}"
+                f" &nbsp;·&nbsp; 👥 {fmt_compact(row['numVotes'])}")
+    return f"📅 {esc(rl)}"
+
+
 def upcoming_grid(items, scope, cols=4):
     for i in range(0, len(items), cols):
         for c, item in zip(st.columns(cols), items[i:i + cols]):
@@ -750,7 +784,7 @@ def upcoming_grid(items, scope, cols=4):
                 with st.container(border=True):
                     poster_or_placeholder(item.get("poster_path"), "🎬", "w342")
                     st.markdown(f"<div class='mc-title' title='{esc(row['primaryTitle'])}'>{esc(row['primaryTitle'])}</div>"
-                                f"<div class='mc-meta'>📅 {esc(release_label(row['release_date']))}</div>"
+                                f"<div class='mc-meta'>{_tmdb_meta(row)}</div>"
                                 f"<div class='mc-sub'>{esc(fmt_genres(row['genres'], 3))}</div>", unsafe_allow_html=True)
                     a, b = st.columns([3, 2])
                     if a.button("▶ Trailer", key=f"{scope}_up_{item['id']}", use_container_width=True):
@@ -784,7 +818,7 @@ def poster_or_placeholder(path, emoji="🎬", size="w500"):
 def title_card(row, scope, *, why="", context_key=None, hide_button=False):
     """Compact card with an Open button (and optional Hide)."""
     key = row["_key"]
-    meta = (f"📅 {esc(release_label(row.get('release_date')))}" if _is_upcoming(row) else
+    meta = (_tmdb_meta(row) if _is_upcoming(row) else
             f"{fmt_rating(row['averageRating'], row['numVotes'])}"
             f" &nbsp;·&nbsp; {fmt_year(row['startYear'])} &nbsp;·&nbsp; 👥 {fmt_compact(row['numVotes'])}")
     with st.container(border=True):
@@ -987,7 +1021,7 @@ def tv_dialog(series_id):
                 st.caption(f"**{s['title']}** · {s['year']}")
 
 
-@st.dialog("📅 Upcoming release", width="large")
+@st.dialog("🎬 Movie details", width="large")
 def upcoming_dialog(key):
     tid = int(str(key).split(":", 1)[1])
     with st.spinner("Loading details..."):
@@ -1021,6 +1055,8 @@ def upcoming_dialog(key):
             st.markdown(f"**Cast:** {', '.join(d['cast'][:5])}")
     st.markdown(f"<div class='plot'>{esc(d.get('overview') or 'No synopsis yet.')}</div>", unsafe_allow_html=True)
     trailer_block(d, title, row["startYear"], default_open=True, key=f"u_{tid}")
+    if d.get("votes"):
+        st.caption(f"⭐ {d.get('rating', 0):.1f}/10 from {int(d['votes']):,} votes")
     c1, c2 = st.columns(2)
     if c1.button("✅ In watchlist (tap to remove)" if in_list(row, "watchlist") else "➕ Add to watchlist",
                  key=f"upwl_dlg_{tid}", use_container_width=True):
