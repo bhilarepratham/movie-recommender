@@ -15,6 +15,7 @@ What's in here
 """
 
 import datetime as dt
+import functools
 import hashlib
 import html
 import json
@@ -82,6 +83,74 @@ div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stV
 div[data-testid="stTextInput"] input { background:rgba(255,255,255,.06) !important; border:1.5px solid rgba(255,107,107,.35) !important;
   border-radius:10px !important; color:#e8e8e8 !important; }
 @media (max-width: 640px) { .header h1 { font-size:1.6rem; } .big-title { font-size:1.3rem; } }
+
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+.stApp, .stApp p, .stApp label, .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp input, .stApp textarea,
+.stApp button, .stApp li, .stApp a { font-family:'Inter',system-ui,-apple-system,'Segoe UI',sans-serif; }
+[data-testid="stIconMaterial"], [class*="material-symbols"] { font-family:'Material Symbols Rounded' !important; }
+::-webkit-scrollbar { width:10px; height:10px; } ::-webkit-scrollbar-track { background:#0a0e27; }
+::-webkit-scrollbar-thumb { background:linear-gradient(#FF6B6B,#4ECDC4); border-radius:8px; }
+@keyframes mcFadeUp { from { opacity:0; transform:translateY(14px); } to { opacity:1; transform:none; } }
+@keyframes mcShift { 0% { background-position:0% 50%; } 50% { background-position:100% 50%; } 100% { background-position:0% 50%; } }
+@keyframes mcPop { from { opacity:0; transform:translateY(24px) scale(.97); } to { opacity:1; transform:none; } }
+@keyframes mcGlow { 0%,100% { box-shadow:0 0 0 0 rgba(255,107,107,.0); } 50% { box-shadow:0 0 22px 2px rgba(255,107,107,.25); } }
+.block-container { animation:mcFadeUp .45s ease both; max-width:1240px; }
+.header { background:linear-gradient(120deg,#FF6B6B,#c471ed,#4ECDC4,#FF6B6B) !important; background-size:300% 300% !important;
+          animation:mcShift 14s ease infinite; position:relative; overflow:hidden; }
+.header::after { content:""; position:absolute; inset:0; background:radial-gradient(circle at 85% 20%,rgba(255,255,255,.22),transparent 45%); pointer-events:none; }
+.header h1 { letter-spacing:-.02em; text-shadow:0 2px 14px rgba(0,0,0,.25); }
+/* cards */
+div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stVerticalBlock"] > div.element-container .mc-title) {
+  transition:transform .18s ease, box-shadow .2s ease, border-color .2s ease; animation:mcFadeUp .4s ease both; overflow:hidden; }
+div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stVerticalBlock"] > div.element-container .mc-title):hover {
+  transform:translateY(-5px); border-color:rgba(255,107,107,.7); box-shadow:0 14px 34px rgba(0,0,0,.45),0 0 0 1px rgba(255,107,107,.35); }
+.poster { position:relative; overflow:hidden; border-radius:12px; aspect-ratio:2/3; background:#141a33; margin-bottom:.55rem; }
+.poster img { width:100%; height:100%; object-fit:cover; display:block; transition:transform .45s ease; }
+div[data-testid="stVerticalBlockBorderWrapper"]:hover .poster img { transform:scale(1.07); }
+.poster::after { content:""; position:absolute; inset:auto 0 0 0; height:38%; background:linear-gradient(transparent,rgba(5,8,22,.78)); pointer-events:none; }
+.pbadge { position:absolute; z-index:2; left:8px; top:8px; background:rgba(8,12,30,.82); backdrop-filter:blur(6px); color:#FFE66D;
+          font-size:.74rem; font-weight:700; padding:3px 9px; border-radius:999px; border:1px solid rgba(255,230,109,.35); }
+.pbadge.soon { color:#4ECDC4; border-color:rgba(78,205,196,.45); }
+.placeholder { animation:mcShift 8s ease infinite; background-size:200% 200% !important; }
+/* IMDb badge */
+.imdb { background:#F5C518; color:#000; font-weight:800; font-size:.78rem; border-radius:4px; padding:1px 6px; letter-spacing:.02em; }
+.imdb-link { color:#f1f5f9 !important; text-decoration:none !important; font-size:1.15rem; display:inline-flex; align-items:center; gap:.4rem;
+             background:rgba(245,197,24,.1); border:1px solid rgba(245,197,24,.35); padding:.3rem .7rem; border-radius:10px; margin:.2rem 0; transition:background .15s; }
+a.imdb-link:hover { background:rgba(245,197,24,.2); }
+.imdb-of, .imdb-votes { color:#9ca3af; font-size:.8rem; font-weight:500; }
+/* buttons, inputs */
+.stButton > button, .stDownloadButton > button { transition:transform .15s ease, box-shadow .2s ease, border-color .2s ease, background .2s ease;
+  border-radius:10px !important; font-weight:600; }
+.stButton > button:hover, .stDownloadButton > button:hover { transform:translateY(-2px); border-color:#FF6B6B !important; color:#fff !important;
+  box-shadow:0 8px 20px rgba(255,107,107,.28); background:linear-gradient(135deg,rgba(255,107,107,.22),rgba(78,205,196,.14)) !important; }
+.stButton > button:active { transform:scale(.97); }
+.stButton > button:focus-visible, input:focus-visible { outline:2px solid #4ECDC4 !important; outline-offset:2px; }
+div[data-baseweb="select"] > div, div[data-testid="stNumberInput"] input { border-radius:10px !important; transition:border-color .2s, box-shadow .2s; }
+div[data-baseweb="select"] > div:focus-within, div[data-testid="stTextInput"] input:focus { border-color:#4ECDC4 !important; box-shadow:0 0 0 3px rgba(78,205,196,.2) !important; }
+/* tabs */
+[data-baseweb="tab-list"] { gap:.35rem; border-bottom:1px solid rgba(255,255,255,.08); flex-wrap:wrap; }
+button[data-baseweb="tab"] { border-radius:10px 10px 0 0; padding:.55rem 1rem; transition:background .2s, color .2s; }
+button[data-baseweb="tab"]:hover { background:rgba(255,107,107,.12); }
+button[data-baseweb="tab"][aria-selected="true"] { color:#FF6B6B !important; font-weight:700; background:rgba(255,107,107,.1); }
+[data-baseweb="tab-highlight"] { background:linear-gradient(90deg,#FF6B6B,#4ECDC4) !important; height:3px !important; border-radius:3px; }
+/* sidebar */
+section[data-testid="stSidebar"] { background:linear-gradient(180deg,#0c1128,#12172f) !important; border-right:1px solid rgba(255,255,255,.06); }
+section[data-testid="stSidebar"] [role="radiogroup"] label { padding:.45rem .7rem; border-radius:10px; transition:background .2s, transform .15s; width:100%; }
+section[data-testid="stSidebar"] [role="radiogroup"] label:hover { background:rgba(255,107,107,.14); transform:translateX(3px); }
+section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) { background:linear-gradient(90deg,rgba(255,107,107,.28),rgba(78,205,196,.12)); font-weight:700; }
+.stat-card { transition:transform .2s, box-shadow .2s; } .stat-card:hover { transform:translateY(-3px); box-shadow:0 8px 22px rgba(255,107,107,.2); }
+/* dialog */
+div[data-testid="stDialog"] { backdrop-filter:blur(6px); }
+div[data-testid="stDialog"] div[role="dialog"] { background:linear-gradient(160deg,#141a38,#0b0f24) !important; border:1px solid rgba(255,107,107,.25);
+  border-radius:18px; animation:mcPop .3s ease both; box-shadow:0 30px 80px rgba(0,0,0,.6); }
+.big-title { letter-spacing:-.01em; } .meta-box { transition:transform .15s; } .meta-box:hover { transform:translateY(-2px); }
+.plot { font-size:.95rem; }
+iframe[data-testid="stVideo"] { border-radius:14px; box-shadow:0 12px 34px rgba(0,0,0,.5); aspect-ratio:16/9; height:auto !important; width:min(100%,860px); display:block; margin:0 auto; }
+hr { border-color:rgba(255,255,255,.08) !important; }
+[data-testid="stMain"] h2 { letter-spacing:-.015em; font-weight:800; }
+[data-testid="stToast"] { border-left:4px solid #4ECDC4; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation:none !important; transition:none !important; } }
+@media (max-width: 640px) { .header { padding:1.1rem 1.2rem; } button[data-baseweb="tab"] { padding:.45rem .6rem; } }
 </style>
 """
 
@@ -279,9 +348,12 @@ def in_list(row, name) -> bool:
 def toggle_list(row, name):
     lst = _lists()[name]
     k = row["_key"]
+    label = {"watchlist": "watchlist", "watched": "watched list"}.get(name, name)
     if k in lst:
         lst.pop(k)
+        st.session_state["_toast"] = (f"Removed from your {label}", "➖")
     else:
+        st.session_state["_toast"] = (f"Added to your {label}", "✅")
         lst[k] = _slim(row)
         if name == "watched":                    # watched implies it's no longer "to watch"
             _lists()["watchlist"].pop(k, None)
@@ -312,7 +384,8 @@ def import_lists_json(text: str) -> bool:
 
 
 def open_title(key, reopen=None):
-    """Open the detail pop-up for `key` on the next run."""
+    """Open the detail pop-up for `key` on the next run (fresh body every time, so no stale trailer/poster)."""
+    st.session_state["open_n"] = st.session_state.get("open_n", 0) + 1
     st.session_state["open_key"] = key
     st.rerun()
 
@@ -546,7 +619,8 @@ def _parse_details(j, ep):
             "first_air": j.get("first_air_date"), "last_air": j.get("last_air_date"),
             "genres": [g["name"] for g in (j.get("genres") or [])],
             "trailer": _pick_trailer(j), "release_date": j.get("release_date") or "", "title": j.get("title") or j.get("name") or "",
-            "language": j.get("original_language") or ""}
+            "language": j.get("original_language") or "",
+            "imdb_id": j.get("imdb_id") or (j.get("external_ids") or {}).get("imdb_id") or ""}
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
@@ -646,6 +720,41 @@ def tmdb_get_obj(path):
         pass
     return {}
 
+
+
+# --------------------------------------------------------------------------
+# IMDb rating (OMDb)
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def fetch_imdb_rating(imdb_id):
+    """(rating, votes) for an IMDb id, or (None, None). Uses the omdb_key secret."""
+    if not imdb_id:
+        return None, None
+    try:
+        key = str(st.secrets["omdb_key"]).strip()
+    except Exception:
+        return None, None
+    try:
+        r = requests.get("https://www.omdbapi.com/", params={"i": imdb_id, "apikey": key}, timeout=6)
+        if r.ok:
+            j = r.json()
+            rating = float(j["imdbRating"]) if j.get("imdbRating") not in (None, "N/A") else None
+            votes = int(str(j.get("imdbVotes", "0")).replace(",", "")) if j.get("imdbVotes") not in (None, "N/A") else None
+            return rating, votes
+    except Exception:
+        pass
+    return None, None
+
+
+def imdb_badge(rating, votes=None, imdb_id=None) -> str:
+    """Yellow IMDb badge HTML (links to the IMDb page when the id is known)."""
+    if not rating:
+        return ""
+    txt = f"<span class='imdb'>IMDb</span> <b>{float(rating):.1f}</b><span class='imdb-of'>/10</span>"
+    if votes:
+        txt += f" <span class='imdb-votes'>{fmt_compact(votes)} votes</span>"
+    if imdb_id and str(imdb_id).startswith("tt"):
+        return f"<a class='imdb-link' href='https://www.imdb.com/title/{esc(imdb_id)}/' target='_blank' rel='noopener'>{txt}</a>"
+    return f"<span class='imdb-link'>{txt}</span>"
 
 
 # --------------------------------------------------------------------------
@@ -793,13 +902,41 @@ def release_label(rd) -> str:
     return f"{nice} · out now"
 
 
-def _tmdb_meta(row) -> str:
+def _short_label(rd) -> str:
+    try:
+        days = (dt.date.fromisoformat(str(rd)[:10]) - dt.date.today()).days
+    except Exception:
+        return "Date TBA"
+    return "today" if days == 0 else "tomorrow" if days == 1 else f"in {days} days" if days > 1 else "out now"
+
+
+def _tmdb_meta(row, short=False) -> str:
     """Future release -> date + countdown; already out -> rating + year (+ votes)."""
     rl = release_label(row["release_date"])
     if "out now" in rl and pd.notna(row["numVotes"]) and float(row["numVotes"] or 0) > 0:
         return (f"{fmt_rating(row['averageRating'], row['numVotes'])} &nbsp;·&nbsp; {fmt_year(row['startYear'])}"
                 f" &nbsp;·&nbsp; 👥 {fmt_compact(row['numVotes'])}")
-    return f"📅 {esc(rl)}"
+    return f"📅 {esc(_short_label(row['release_date']) if short else rl)}"
+
+
+def poster_html(path, badge="", soon=False, size="w342"):
+    """Poster with a rating/date pill that zooms slightly on card hover. Falls back to the gradient placeholder."""
+    pill = f"<span class='pbadge{' soon' if soon else ''}'>{badge}</span>" if badge else ""
+    if path:
+        return f"<div class='poster'>{pill}<img loading='lazy' alt='' src='{IMG}/{size}{path}'></div>"
+    return f"<div class='poster'>{pill}<div class='placeholder' style='height:100%'>🎬</div></div>"
+
+
+def _poster_badge(row):
+    """('7.5', False) for released titles with votes, ('Mar 5', True) for upcoming."""
+    rl = release_label(row["release_date"])
+    if "out now" in rl and pd.notna(row["numVotes"]) and float(row["numVotes"] or 0) > 0 and pd.notna(row["averageRating"]):
+        return f"⭐ {float(row['averageRating']):.1f}", False
+    try:
+        d = dt.date.fromisoformat(str(row["release_date"])[:10])
+        return f"📅 {d.strftime('%b')} {d.day}", True
+    except Exception:
+        return "Soon", True
 
 
 def upcoming_grid(items, scope, cols=4):
@@ -808,9 +945,10 @@ def upcoming_grid(items, scope, cols=4):
             with c:
                 row = upcoming_row(item)
                 with st.container(border=True):
-                    poster_or_placeholder(item.get("poster_path"), "🎬", "w342")
+                    badge, soon = _poster_badge(row)
+                    st.markdown(poster_html(item.get("poster_path"), badge, soon), unsafe_allow_html=True)
                     st.markdown(f"<div class='mc-title' title='{esc(row['primaryTitle'])}'>{esc(row['primaryTitle'])}</div>"
-                                f"<div class='mc-meta'>{_tmdb_meta(row)}</div>"
+                                f"<div class='mc-meta'>{_tmdb_meta(row, True)}</div>"
                                 f"<div class='mc-sub'>{esc(fmt_genres(row['genres'], 3))}</div>", unsafe_allow_html=True)
                     a, b = st.columns([3, 2])
                     if a.button("▶ Trailer", key=f"{scope}_up_{item['id']}", use_container_width=True):
@@ -837,7 +975,7 @@ def spotlight(item, scope="spot"):
                         + (f"<div class='plot' style='margin-top:.6rem'>{esc(ov[:320] + ('...' if len(ov) > 320 else ''))}</div>" if ov else ""),
                         unsafe_allow_html=True)
             c1, c2, _ = st.columns([1, 1, 2])
-            if c1.button("▶ Trailer & details", key=f"{scope}_sp_{item['id']}", use_container_width=True):
+            if c1.button("▶ Trailer", key=f"{scope}_sp_{item['id']}", use_container_width=True):
                 open_title(row["_key"])
             saved = in_list(row, "watchlist")
             if c2.button("✅ Saved" if saved else "➕ Watchlist", key=f"{scope}_spwl_{item['id']}", use_container_width=True):
@@ -938,6 +1076,17 @@ def render_sidebar_lists(slot):
 _CTX = {}
 
 
+def _dialog(title):
+    """st.dialog whose whole body sits in a container keyed per opening, so the browser remounts it (no stale video)."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def inner(*a):
+            with st.container(key=f"dlgbody_{st.session_state.get('open_n', 0)}"):
+                return fn(*a)
+        return st.dialog(title, width="large")(inner)
+    return deco
+
+
 def set_context(catalog, idx):
     _CTX["catalog"], _CTX["idx"] = catalog, idx
 
@@ -951,7 +1100,7 @@ def _row_for_key(key):
     return pd.Series(saved) if saved else None
 
 
-@st.dialog("🎬 Title details", width="large")
+@_dialog("🎬 Title details")
 def movie_dialog(key):
     row = _row_for_key(key)
     if row is None:
@@ -969,8 +1118,7 @@ def movie_dialog(key):
         rt = f"{int(runtime)} min" if runtime and not pd.isna(runtime) else "-"
         st.markdown(
             f"<div class='big-title'>{esc(row['primaryTitle'])}</div>"
-            f"<div class='big-rating'>{fmt_rating(row['averageRating'], row['numVotes'])}/10 "
-            f"<span style='color:#9ca3af;font-weight:400;font-size:.85rem'>({int(row['numVotes']):,} votes)</span></div>"
+            f"<div class='big-rating'>{imdb_badge(row['averageRating'], row['numVotes'], row.get('tconst')) or 'Not yet rated'}</div>"
             + (f"<div style='color:#9ca3af;font-style:italic'>{esc(d['tagline'])}</div>" if d.get("tagline") else "")
             + "<div class='meta-grid'>"
             f"<div class='meta-box'><div class='meta-label'>YEAR</div><div class='meta-value'>{fmt_year(row['startYear'])}</div></div>"
@@ -1031,7 +1179,7 @@ def movie_dialog(key):
                 st.caption(f"**{s['title']}** · {s['year']}" + (f" · ⭐ {s['rating']:.1f}" if s["rating"] else ""))
 
 
-@st.dialog("📺 Series details", width="large")
+@_dialog("📺 Series details")
 def tv_dialog(series_id):
     with st.spinner("Loading series..."):
         d = fetch_tmdb_tv(series_id)
@@ -1070,7 +1218,7 @@ def tv_dialog(series_id):
                 st.caption(f"**{s['title']}** · {s['year']}")
 
 
-@st.dialog("🎬 Movie details", width="large")
+@_dialog("🎬 Movie details")
 def upcoming_dialog(key):
     tid = int(str(key).split(":", 1)[1])
     with st.spinner("Loading details..."):
@@ -1104,8 +1252,11 @@ def upcoming_dialog(key):
             st.markdown(f"**Cast:** {', '.join(d['cast'][:5])}")
     st.markdown(f"<div class='plot'>{esc(d.get('overview') or 'No synopsis yet.')}</div>", unsafe_allow_html=True)
     trailer_block(d, title, row["startYear"], default_open=True, key=f"u_{tid}")
-    if d.get("votes"):
-        st.caption(f"⭐ {d.get('rating', 0):.1f}/10 from {int(d['votes']):,} votes")
+    imdb_r, imdb_v = fetch_imdb_rating(d.get("imdb_id"))
+    if imdb_r:
+        st.markdown(imdb_badge(imdb_r, imdb_v, d.get("imdb_id")), unsafe_allow_html=True)
+    elif d.get("votes"):
+        st.caption(f"⭐ {d.get('rating', 0):.1f}/10 audience score from {int(d['votes']):,} votes")
     c1, c2 = st.columns(2)
     if c1.button("✅ In watchlist (tap to remove)" if in_list(row, "watchlist") else "➕ Add to watchlist",
                  key=f"upwl_dlg_{tid}", use_container_width=True):
@@ -1127,6 +1278,9 @@ def upcoming_dialog(key):
 
 def show_pending_dialogs():
     """Call at the END of the script so a click made earlier in the same run can open its dialog."""
+    toast = st.session_state.pop("_toast", None)
+    if toast:
+        st.toast(toast[0], icon=toast[1])
     tv = st.session_state.pop("open_tv", None)
     key = st.session_state.pop("open_key", None)
     if tv:
