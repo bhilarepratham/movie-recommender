@@ -472,3 +472,14 @@ elif page == "📊 Analytics":
 # --------------------------------------------------------------------------
 im.render_sidebar_lists(list_slot)
 im.show_pending_dialogs()
+
+
+if page == "📊 Analytics":
+    st.divider()
+    with st.expander("🛠 App health"):
+        ok, msg = im.omdb_health()
+        st.markdown(f"**IMDb ratings for new titles:** {'✅ working' if ok else '⚠️ not working'}" + ("" if ok else f" ({im.esc(msg)})"))
+        if not ok:
+            st.caption("Titles in the library still show their IMDb rating. New releases and series fall back to the audience score "
+                       "until the ratings key is fixed in the app settings.")
+        st.markdown(f"**Posters, trailers and listings:** {'✅ working' if im.tmdb_get_list('/trending/all/day') else '⚠️ not responding'}")
