@@ -70,8 +70,21 @@ hidden = im.hidden_keys()
 # --------------------------------------------------------------------------
 # Reusable browse block (search + filters + sort + grid + pagination)
 # --------------------------------------------------------------------------
-def browse(source, scope, kind, *, default_min_votes=1000, show_language=True):
+def _reset_filters(scope, ymin, ymax):
+    st.session_state.update({f"q_{scope}": "", f"g_{scope}": "All", f"l_{scope}": "All",
+                             f"s_{scope}": list(im.SORT_OPTIONS)[0], f"r_{scope}": 0.0, f"v_{scope}": 0,
+                             f"y_{scope}": (ymin, ymax)})
+
+
+def browse(source, scope, kind, *, show_language=True, allow_everything=False):
+    """Search + filters + sort + grid. Defaults hide NOTHING: every filter starts wide open."""
+    show_all = False
+    if allow_everything:
+        show_all = st.radio("Show", ["Movies", "Everything (movies, series, shorts, specials...)"],
+                            horizontal=True, key=f"show_{scope}") != "Movies"
+    section = source if (kind == "all" or show_all) else source[im.type_mask(source, kind)]
     genres, langs = im.filter_options(source, scope)
+
     query = st.text_input("Search", placeholder="Search by title, e.g. Inception, Parasite, Dangal",
                           key=f"q_{scope}", label_visibility="collapsed")
     a, b, c = st.columns([2, 2, 2])
@@ -79,20 +92,28 @@ def browse(source, scope, kind, *, default_min_votes=1000, show_language=True):
     lang = b.selectbox("Language", ["All"] + langs, key=f"l_{scope}") if show_language else "All"
     sort = c.selectbox("Sort by", list(im.SORT_OPTIONS), key=f"s_{scope}")
     d, e, f = st.columns([1, 2, 2])
-    min_rating = d.number_input("Min ⭐", 0.0, 10.0, 6.0, 0.5, key=f"r_{scope}")
-    min_votes = e.select_slider("Min votes", [0, 100, 500, 1000, 5000, 20000, 100000],
-                                value=default_min_votes, key=f"v_{scope}")
+    min_rating = d.number_input("Min ⭐", 0.0, 10.0, 0.0, 0.5, key=f"r_{scope}",
+                                help="0 also shows titles that have no rating yet")
+    min_votes = e.select_slider("Min votes", [0, 100, 500, 1000, 5000, 20000, 100000], value=0, key=f"v_{scope}",
+                                help="0 shows new releases that haven't collected votes yet")
     ymin, ymax = int(np.nanmin(source["startYear"])), int(np.nanmax(source["startYear"]))
-    years = f.slider("Year range", ymin, ymax, (max(ymin, 1990), ymax), key=f"y_{scope}")
+    years = f.slider("Year range", ymin, ymax, (ymin, ymax), key=f"y_{scope}")
+    year_arg = None if years == (ymin, ymax) else years      # untouched slider must not drop titles with no year
 
-    im.reset_page_on_change(scope, (query, genre, lang, sort, min_rating, min_votes, years))
-    res = im.filter_catalog(source, query, genre, lang, years, min_rating, min_votes, kind, hidden)
+    im.reset_page_on_change(scope, (query, genre, lang, sort, min_rating, min_votes, years, show_all))
+    res = im.filter_catalog(section, query, genre, lang, year_arg, min_rating, min_votes, "all", hidden)
     res = im.sort_catalog(res, sort, query)
+
+    hidden_n = len(section) - len(res)
+    r1, r2 = st.columns([5, 1])
+    r1.caption(f"{len(section):,} titles in this section · showing {len(res):,}"
+               + (f" · your filters hide {hidden_n:,}" if hidden_n else ""))
+    r2.button("↺ Reset", key=f"reset_{scope}", on_click=_reset_filters, args=(scope, ymin, ymax),
+              use_container_width=True, help="Clear every filter and search")
     if res.empty:
-        st.info("Nothing matches. Try lowering the minimum votes or rating, or widening the year range.")
+        st.info("Nothing matches. Press Reset to clear the filters.")
         return
-    page_df = im.paginate(res, scope)
-    im.title_grid(page_df, scope)
+    im.title_grid(im.paginate(res, scope), scope)
 
 
 # --------------------------------------------------------------------------
@@ -170,7 +191,7 @@ if page == "🏠 Home":
 
 elif page == "🎬 Movies":
     st.markdown("## 🎬 Movies")
-    browse(catalog, "movies", "movie")
+    browse(catalog, "movies", "movie", allow_everything=True)
 
 elif page == "📺 TV Series":
     st.markdown("## 📺 TV Series")
@@ -190,11 +211,11 @@ elif page == "📺 TV Series":
                             st.session_state["open_tv"] = item["id"]
                             st.rerun()
     with t2:
-        browse(catalog, "tvlib", "tv", default_min_votes=500)
+        browse(catalog, "tvlib", "tv")
 
 elif page == "🇮🇳 Indian":
     st.markdown("## 🇮🇳 Indian Cinema")
-    browse(indian_df, "indian", "movie", default_min_votes=500)
+    browse(indian_df, "indian", "movie", allow_everything=True)
 
 elif page == "❤️ My List":
     L = im._lists()
