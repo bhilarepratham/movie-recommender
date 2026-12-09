@@ -220,6 +220,7 @@ elif page == "📺 TV Series":
                         st.caption(f"⭐ {item['vote_average']:.1f}" if item.get("vote_average") else "Not yet rated")
                         if st.button("Open", key=f"tv_{item['id']}", use_container_width=True):
                             st.session_state["open_tv"] = item["id"]
+                            st.session_state["open_n"] = st.session_state.get("open_n", 0) + 1
                             st.rerun()
     with t2:
         browse(catalog, "tvlib", "tv")
